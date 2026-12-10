@@ -156,7 +156,7 @@ export default {
       "Detects abnormal durations (too brief or stuck on screen), invalid timestamps, and overlapping consecutive cues.",
     "quality.metric.text_integrity": "Text integrity",
     "quality.help.text_integrity":
-      "Checks for corrupted characters, encoding errors (mojibake), empty lines, and consecutive duplicate cues.",
+      "Checks for corrupted characters, encoding errors (mojibake), missing diacritics or accented letters, empty lines, and consecutive duplicate cues.",
 
     "progress.syncing": "Syncing…",
     "progress.preparing": "Preparing…",

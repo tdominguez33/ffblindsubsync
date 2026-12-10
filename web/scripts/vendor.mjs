@@ -42,15 +42,25 @@ const bridgeSrc = path.join(webDir, "src", "ffsubsync_bridge.py");
 const outDir = path.join(webDir, "vendor");
 const outFile = path.join(outDir, "py_sources.json");
 
+async function collectPyFiles(dir, prefix, out) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === "__pycache__" || entry.name.startsWith(".")) continue;
+    const full = path.join(dir, entry.name);
+    const rel = `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      await collectPyFiles(full, rel, out);
+    } else if (entry.isFile() && entry.name.endsWith(".py")) {
+      out[rel] = await fs.readFile(full, "utf8");
+    }
+  }
+}
+
 async function main() {
   const sources = {};
 
-  const entries = await fs.readdir(ffsubsyncPkg);
-  for (const name of entries.sort()) {
-    if (!name.endsWith(".py")) continue;
-    const text = await fs.readFile(path.join(ffsubsyncPkg, name), "utf8");
-    sources[`ffsubsync/${name}`] = text;
-  }
+  await collectPyFiles(ffsubsyncPkg, "ffsubsync", sources);
   if (!sources["ffsubsync/__init__.py"]) {
     throw new Error(`no ffsubsync package found at ${ffsubsyncPkg}`);
   }

@@ -156,7 +156,7 @@ export default {
       "Detecta duraciones anómalas (líneas demasiado breves o largas), tiempos inválidos y solapamientos entre subtítulos consecutivos.",
     "quality.metric.text_integrity": "Integridad de texto",
     "quality.help.text_integrity":
-      "Revisa que no haya caracteres corruptos, errores de codificación (mojibake), líneas vacías ni subtítulos duplicados.",
+      "Revisa que no haya caracteres corruptos, errores de codificación (mojibake), tildes o letras acentuadas faltantes, líneas vacías ni subtítulos duplicados.",
 
     "progress.syncing": "Sincronizando…",
     "progress.preparing": "Preparando…",

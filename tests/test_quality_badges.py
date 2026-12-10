@@ -333,3 +333,233 @@ def test_end_to_end_cli_run_populates_quality_and_logs(tmp_path, caplog):
     assert q["subtitle"]["score"] >= 85
     assert any("sync confidence:" in rec.message for rec in caplog.records)
     assert any("subtitle quality:" in rec.message for rec in caplog.records)
+
+
+_SPANISH_SAMPLE_LINES = [
+    "¿Qué pasó con los dólares que teníamos en la caja?",
+    "No sé, señor, pero la policía llegó muy rápido anoche.",
+    "También me dijo que mañana vamos a tener más información.",
+    "Siempre pensé que esta situación iba a ser difícil para todos.",
+    "¿Dónde está el teléfono? Quiero llamar a mi compañero ahora.",
+    "Hace muchos años que vivimos aquí y nunca vimos algo así.",
+    "La verdad es que no tengo ninguna razón para dudar de ella.",
+    "Después de la reunión, hablaremos con calma sobre la decisión.",
+    "Perdón por llegar tarde, había muchísimo tráfico en la estación.",
+    "¿Quién podría creer una historia tan extraña como esa?",
+    "Necesitamos un plan mejor antes de que termine la noche.",
+    "El último número de la película fue fantástico, ¿no crees?",
+]
+
+
+def _delete_spanish_diacritics(text: str) -> str:
+    return "".join(ch for ch in text if ch not in "áéíóúüñÁÉÍÓÚÜÑ¿¡")
+
+
+def _strip_spanish_accents(text: str) -> str:
+    table = str.maketrans(
+        "áéíóúüñÁÉÍÓÚÜÑ¿¡",
+        "aeiouunAEIOUUN  ",
+    )
+    return text.translate(table).strip()
+
+
+def _qmark_spanish_diacritics(text: str) -> str:
+    return "".join("?" if ch in "áéíóúüñÁÉÍÓÚÜÑ" else ch for ch in text)
+
+
+def test_spanish_diacritics_integrity_detects_deleted_and_stripped_accents():
+    from ffsubsync.quality import compute_overall_score
+
+    ref, intervals = _make_irregular_timeline(n=36, seed=11)
+    clean_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: _SPANISH_SAMPLE_LINES[i % len(_SPANISH_SAMPLE_LINES)],
+    )
+    deleted_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: _delete_spanish_diacritics(
+            _SPANISH_SAMPLE_LINES[i % len(_SPANISH_SAMPLE_LINES)]
+        ),
+    )
+    stripped_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: _strip_spanish_accents(
+            _SPANISH_SAMPLE_LINES[i % len(_SPANISH_SAMPLE_LINES)]
+        ),
+    )
+    qmark_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: _qmark_spanish_diacritics(
+            _SPANISH_SAMPLE_LINES[i % len(_SPANISH_SAMPLE_LINES)]
+        ),
+    )
+
+    q_clean = compute_quality_metrics(ref, clean_cues, best_peak_snr=18.0, best_peak_margin=9.0)
+    q_deleted = compute_quality_metrics(ref, deleted_cues, best_peak_snr=18.0, best_peak_margin=9.0)
+    q_stripped = compute_quality_metrics(ref, stripped_cues, best_peak_snr=18.0, best_peak_margin=9.0)
+    q_qmark = compute_quality_metrics(ref, qmark_cues, best_peak_snr=18.0, best_peak_margin=9.0)
+
+    # Clean Spanish keeps full text_integrity and high subtitle quality.
+    assert q_clean["subtitle"]["metrics"]["text_integrity"] == 100
+    assert q_clean["subtitle"]["score"] >= 85
+
+    # Deleted accented letters ("Dólares" -> "Dlares") are severely penalized.
+    assert q_deleted["subtitle"]["metrics"]["text_integrity"] <= 25
+    assert q_deleted["subtitle"]["score"] <= 45
+
+    # Mid-word '?' replacements ("D?lares") are also severely penalized.
+    assert q_qmark["subtitle"]["metrics"]["text_integrity"] <= 25
+    assert q_qmark["subtitle"]["score"] <= 45
+
+    # Plain accent-stripped Spanish ("Dolares") is visibly penalized, less than deletion.
+    assert q_stripped["subtitle"]["metrics"]["text_integrity"] <= 50
+    assert q_stripped["subtitle"]["score"] <= 72
+    assert (
+        q_deleted["subtitle"]["metrics"]["text_integrity"]
+        < q_stripped["subtitle"]["metrics"]["text_integrity"]
+        < q_clean["subtitle"]["metrics"]["text_integrity"]
+    )
+
+    # Ranking prefers clean Spanish over stripped or deleted-letter Spanish.
+    assert compute_overall_score(q_clean) > compute_overall_score(q_stripped)
+    assert compute_overall_score(q_stripped) > compute_overall_score(q_deleted)
+
+
+def test_spanish_diacritics_all_caps_intact_vs_deleted():
+    ref, intervals = _make_irregular_timeline(n=36, seed=13)
+    caps_stripped = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: _strip_spanish_accents(
+            _SPANISH_SAMPLE_LINES[i % len(_SPANISH_SAMPLE_LINES)]
+        ).upper(),
+    )
+    caps_deleted = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: _delete_spanish_diacritics(
+            _SPANISH_SAMPLE_LINES[i % len(_SPANISH_SAMPLE_LINES)]
+        ).upper(),
+    )
+
+    q_caps_stripped = compute_quality_metrics(ref, caps_stripped, best_peak_snr=16.0)
+    q_caps_deleted = compute_quality_metrics(ref, caps_deleted, best_peak_snr=16.0)
+
+    # All-caps with intact letters gets a gentler penalty than mixed-case or deleted letters.
+    assert 65 <= q_caps_stripped["subtitle"]["metrics"]["text_integrity"] <= 85
+    assert q_caps_deleted["subtitle"]["metrics"]["text_integrity"] <= 35
+
+
+def test_spanish_diacritics_no_false_positives_on_other_languages_or_short_tracks():
+    ref, intervals = _make_irregular_timeline(n=36, seed=17)
+
+    language_samples = {
+        "english": [
+            "What happened to the dollars we left in the safe last night?",
+            "I do not know, sir, but the police arrived very quickly.",
+            "We always thought this situation would be difficult for everyone.",
+            "Where is the phone? I want to call my partner right now.",
+        ],
+        "portuguese_ascii": [
+            "O que aconteceu com o dinheiro que nos deixamos na caixa ontem?",
+            "Eu nao sei, mas voce precisa falar com ele agora mesmo.",
+            "Nos sempre achamos que isso seria muito dificil para todos nos.",
+            "Obrigado por tudo, vamos fazer uma coisa melhor depois da noite.",
+        ],
+        "french_ascii": [
+            "Qu'est-ce qui s'est passe avec l'argent que nous avons laisse ici?",
+            "Je ne sais pas, mais vous devez parler avec lui maintenant.",
+            "Nous avons toujours pense que cette situation serait tres difficile.",
+            "Merci pour tout, nous allons faire quelque chose de bien ce soir.",
+        ],
+        "italian_ascii": [
+            "Che cosa e successo con i soldi che abbiamo lasciato qui ieri?",
+            "Non lo so, ma adesso dobbiamo parlare con loro prima di sera.",
+            "Abbiamo sempre pensato che questo momento sarebbe molto difficile.",
+            "Grazie mille per tutto, voglio fare qualcosa di buono stasera.",
+        ],
+        "german_ascii": [
+            "Was ist mit dem Geld passiert, das wir gestern hier gelassen haben?",
+            "Ich weiss es nicht, aber wir muessen jetzt sofort mit ihm sprechen.",
+            "Wir haben immer gedacht, dass diese Situation sehr schwer wird.",
+            "Danke fuer alles, wir machen heute Nacht noch etwas Gutes.",
+        ],
+    }
+
+    for lang, lines in language_samples.items():
+        cues = _cues_from_intervals(
+            intervals, text_fn=lambda i, _d, _l=lines: _l[i % len(_l)]
+        )
+        q = compute_quality_metrics(ref, cues, best_peak_snr=16.0)
+        assert q["subtitle"]["metrics"]["text_integrity"] == 100, (
+            "unexpected diacritic penalty on %s" % lang
+        )
+
+    # Short forced/signs Spanish track (< 60 words) should not be penalized.
+    short_cues = _cues_from_intervals(
+        intervals[:4],
+        text_fn=lambda i, _d: ["NUEVA YORK", "TRES DIAS DESPUES", "LA ESTACION", "FIN"][i],
+    )
+    q_short = compute_quality_metrics(ref, short_cues, best_peak_snr=16.0)
+    assert q_short["subtitle"]["metrics"]["text_integrity"] == 100
+
+
+def test_diacritic_profile_registry_is_extensible_to_other_languages():
+    from dataclasses import replace
+    from ffsubsync.diacritics import (
+        LANGUAGE_PROFILES,
+        compute_diacritic_penalty,
+    )
+
+    french_clean = [
+        "Qu'est-ce qui s'est passé avec l'argent que nous avons laissé ici?",
+        "Je ne sais pas, mais vous devez parler avec lui maintenant, très vite.",
+        "Nous avons toujours pensé que cette situation serait vraiment difficile.",
+        "Merci beaucoup pour tout, nous allons faire quelque chose de génial ce soir.",
+    ] * 8
+    french_stripped = [
+        "Qu'est-ce qui s'est passe avec l'argent que nous avons laisse ici?",
+        "Je ne sais pas, mais vous devez parler avec lui maintenant, tres vite.",
+        "Nous avons toujours pense que cette situation serait vraiment difficile.",
+        "Merci beaucoup pour tout, nous allons faire quelque chose de genial ce soir.",
+    ] * 8
+
+    # By default, French profile has diacritic checks disabled (0 penalty).
+    assert compute_diacritic_penalty(french_stripped) == 0.0
+
+    # Enabling French only requires populating its LanguageProfile — zero engine changes.
+    custom_profiles = dict(LANGUAGE_PROFILES)
+    custom_profiles["fr"] = replace(
+        LANGUAGE_PROFILES["fr"],
+        diacritics="éèêëàâçùûôîïœÉÈÊËÀÂÇÙÛÔÎÏŒ",
+        min_diacritic_rate=0.008,
+    )
+    assert compute_diacritic_penalty(french_clean, profiles=custom_profiles) == 0.0
+    assert compute_diacritic_penalty(french_stripped, profiles=custom_profiles) >= 45.0
+
+
+def test_diacritic_check_handles_nfd_unicode_repeated_names_and_urls():
+    import unicodedata
+    from ffsubsync.diacritics import compute_diacritic_penalty
+
+    # 1. NFD-decomposed clean Spanish (e.g. macOS exports) must not be penalized.
+    nfd_lines = [
+        unicodedata.normalize("NFD", line) for line in _SPANISH_SAMPLE_LINES * 3
+    ]
+    assert compute_diacritic_penalty(nfd_lines) == 0.0
+
+    # 2. A single repeated character name colliding with mangled_words ("Sera" / "Nico")
+    #    inside otherwise clean Spanish must not trigger partial-corruption penalty.
+    repeated_name_lines = [
+        "¡Sera! ¿Dónde estás, Sera? Tenemos que hablar ahora mismo.",
+        "Sera me dijo que venía mañana con más información para todos.",
+        "¿Alguien vio a Sera? La policía preguntó por ella hace diez minutos.",
+        "Sera siempre llega tarde, pero esta vez es una situación muy difícil.",
+        "Tranquila, Sera sabe exactamente qué hacer cuando hay problemas así.",
+        "Gracias por ayudar a Sera, de verdad te lo agradezco muchísimo.",
+    ] * 4
+    assert compute_diacritic_penalty(repeated_name_lines) == 0.0
+
+    # 3. URL query strings ("watch?v=1") must not be mistaken for mid-word '?' corruption.
+    url_lines = [
+        line + " https://example.com/watch?v=123" for line in _SPANISH_SAMPLE_LINES * 3
+    ]
+    assert compute_diacritic_penalty(url_lines) == 0.0

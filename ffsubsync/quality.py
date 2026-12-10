@@ -13,7 +13,8 @@ Produces two independent 0-100 assessments for a sync result:
   - ``timeline_coverage``: span alignment against active speech in the reference.
   - ``reading_speed``: comfortable characters-per-second (CPS) distribution.
   - ``timing_hygiene``: healthy durations and absence of internal overlaps.
-  - ``text_integrity``: absence of broken encoding / mojibake / empty / duplicate cues.
+  - ``text_integrity``: absence of broken encoding / mojibake / missing
+    diacritics / empty / duplicate cues.
 
 Only final aggregate 0-100 scores are returned (no per-chunk raw series) so the
 payload stays compact across CLI, desktop, and web/Pyodide builds.
@@ -24,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ffsubsync.constants import SAMPLE_RATE
+from ffsubsync.diacritics import compute_diacritic_penalty
 from ffsubsync.generic_subtitles import GenericSubtitle
 from ffsubsync.split_aligner import (
     _MAX_GUARD_SAMPLES,
@@ -748,7 +750,7 @@ def _score_timing_hygiene(
 
 
 def _score_text_integrity(cues: List[GenericSubtitle]) -> float:
-    """Detect broken encoding, mojibake, empty lines, and duplicate cues."""
+    """Detect broken encoding, mojibake, missing diacritics, and empty/duplicate cues."""
     n = len(cues)
     if n == 0:
         return 0.0
@@ -757,6 +759,7 @@ def _score_text_integrity(cues: List[GenericSubtitle]) -> float:
     mojibake_cues = 0
     empty_cues = 0
     dup_cues = 0
+    clean_texts: List[str] = []
 
     prev_clean = ""
     prev_end_s: Optional[float] = None
@@ -773,6 +776,7 @@ def _score_text_integrity(cues: List[GenericSubtitle]) -> float:
         if not clean and not is_drawing:
             empty_cues += 1
         elif clean:
+            clean_texts.append(clean)
             start_s = sub.start.total_seconds()
             if (
                 prev_clean
@@ -788,8 +792,11 @@ def _score_text_integrity(cues: List[GenericSubtitle]) -> float:
     mojibake_pen = min(60.0, (float(mojibake_cues) / float(n)) * 300.0)
     empty_pen = min(40.0, (float(empty_cues) / float(n)) * 150.0)
     dup_pen = min(25.0, (float(dup_cues) / float(n)) * 120.0)
+    diacritic_pen = compute_diacritic_penalty(clean_texts)
 
-    return _clamp(100.0 - corrupt_pen - mojibake_pen - empty_pen - dup_pen)
+    return _clamp(
+        100.0 - corrupt_pen - mojibake_pen - empty_pen - dup_pen - diacritic_pen
+    )
 
 
 # ---------------------------------------------------------------------------
