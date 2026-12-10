@@ -341,14 +341,43 @@ def _primary_audio_language(streams: List[Dict[str, Any]]) -> str:
     return _normalize_lang_code((audio_streams[0].get("tags") or {}).get("language"))
 
 
+def _select_pacing_stream(streams: List[Dict[str, Any]]) -> Optional[str]:
+    """Return a dense audio (preferred) or video stream specifier ``'0:<idx>'``
+    for pacing time-limited embedded-subtitle extraction, or ``None``.
+    """
+    audio_streams = [
+        s
+        for s in streams
+        if s.get("codec_type") == "audio" and s.get("index") is not None
+    ]
+    for s in audio_streams:
+        disp = s.get("disposition") or {}
+        if disp.get("default") and not disp.get("comment"):
+            return "0:{}".format(s["index"])
+    for s in audio_streams:
+        disp = s.get("disposition") or {}
+        if not disp.get("comment"):
+            return "0:{}".format(s["index"])
+    if audio_streams:
+        return "0:{}".format(audio_streams[0]["index"])
+    for s in streams:
+        if s.get("codec_type") != "video" or s.get("index") is None:
+            continue
+        if (s.get("disposition") or {}).get("attached_pic"):
+            continue
+        return "0:{}".format(s["index"])
+    return None
+
+
 def _probe_embedded_subtitle_streams_with_meta(
     fname: str,
     ffmpeg_path: Optional[str] = None,
     gui_mode: bool = False,
-) -> Tuple[Optional[List[str]], str, Dict[str, Dict[str, Any]]]:
+) -> Tuple[Optional[List[str]], str, Dict[str, Dict[str, Any]], Optional[str]]:
     """Enumerate usable text subtitle streams and metadata in a single ffprobe pass.
 
-    Returns ``(streams, primary_audio_lang, meta_by_spec)`` where ``streams`` is:
+    Returns ``(streams, primary_audio_lang, meta_by_spec, pacing_stream)`` where
+    ``streams`` is:
     - ``None`` when ffprobe is unavailable or fails (signal to degrade to blind
       per-stream probing),
     - ``[]`` when ffprobe worked and found no usable text subtitle streams, or
@@ -359,7 +388,7 @@ def _probe_embedded_subtitle_streams_with_meta(
         "-loglevel",
         "fatal",
         "-show_entries",
-        "stream=index,codec_type,codec_name:stream_disposition=default,forced,comment,hearing_impaired:stream_tags=language,title",
+        "stream=index,codec_type,codec_name:stream_disposition=default,forced,comment,hearing_impaired,attached_pic:stream_tags=language,title",
         "-of",
         "json",
         fname,
@@ -369,13 +398,13 @@ def _probe_embedded_subtitle_streams_with_meta(
         output = process.communicate()[0]
     except OSError as e:
         logger.warning("ffprobe unavailable while enumerating subtitles: %s", e)
-        return None, "", {}
+        return None, "", {}, None
     if process.returncode != 0:
-        return None, "", {}
+        return None, "", {}, None
 
     raw_text = output.decode("utf-8", errors="replace").strip()
     if not raw_text:
-        return [], "", {}
+        return [], "", {}, None
 
     # Real ffprobe emits JSON; test stubs may still emit legacy CSV lines.
     try:
@@ -388,6 +417,7 @@ def _probe_embedded_subtitle_streams_with_meta(
 
     if isinstance(raw_streams, list):
         audio_lang = _primary_audio_language(raw_streams)
+        pacing_stream = _select_pacing_stream(raw_streams)
         streams: List[str] = []
         meta: Dict[str, Dict[str, Any]] = {}
         for s in raw_streams:
@@ -422,7 +452,7 @@ def _probe_embedded_subtitle_streams_with_meta(
                 "lang": _normalize_lang_code(tags.get("language")),
                 "is_default": bool(disp.get("default")),
             }
-        return streams, audio_lang, meta
+        return streams, audio_lang, meta, pacing_stream
 
     # Fallback parser for legacy CSV ffprobe output (used by unit-test mocks).
     streams = []
@@ -444,7 +474,7 @@ def _probe_embedded_subtitle_streams_with_meta(
             )
             continue
         streams.append(spec)
-    return streams, "", {}
+    return streams, "", {}, None
 
 
 def _probe_embedded_subtitle_streams(
@@ -453,7 +483,7 @@ def _probe_embedded_subtitle_streams(
     gui_mode: bool = False,
 ) -> Optional[List[str]]:
     """Enumerate usable text-based subtitle streams in ``fname`` via ffprobe."""
-    streams, _, _ = _probe_embedded_subtitle_streams_with_meta(
+    streams, _, _, _ = _probe_embedded_subtitle_streams_with_meta(
         fname, ffmpeg_path=ffmpeg_path, gui_mode=gui_mode
     )
     return streams
@@ -638,6 +668,7 @@ class VideoSpeechTransformer(TransformerMixin):
         self.used_embedded_subs_: bool = False
         self.reference_source_: Optional[str] = None
         self._last_ffmpeg_stderr_: str = ""
+        self._last_probe_pacing_stream_: Optional[str] = None
         self._audio_fallback_cache_: Optional[
             Tuple[str, np.ndarray, List[Tuple[str, np.ndarray]]]
         ] = None
@@ -648,11 +679,14 @@ class VideoSpeechTransformer(TransformerMixin):
         return self.used_embedded_subs_ and self.ref_stream is None
 
     def _probe_embedded_subtitle_streams(self, fname: str) -> Optional[List[str]]:
-        streams, audio_lang, meta = _probe_embedded_subtitle_streams_with_meta(
-            fname, ffmpeg_path=self.ffmpeg_path, gui_mode=self.gui_mode
+        streams, audio_lang, meta, pacing_stream = (
+            _probe_embedded_subtitle_streams_with_meta(
+                fname, ffmpeg_path=self.ffmpeg_path, gui_mode=self.gui_mode
+            )
         )
         self._last_probe_audio_lang_ = audio_lang
         self._last_probe_sub_meta_ = meta
+        self._last_probe_pacing_stream_ = pacing_stream
         return streams
 
     def _extract_embedded_subs_single_pass(
@@ -666,7 +700,28 @@ class VideoSpeechTransformer(TransformerMixin):
         the temp dir. Returns one ``(stream, buffer)`` pair per stream that
         produced data, or ``None`` if the ffmpeg invocation failed wholesale
         (the caller then falls back to per-stream extraction).
+
+        When ``max_duration_seconds`` is set, each subtitle output carries an
+        output-side ``-t`` cap (ffmpeg ignores input-side ``-t`` when only
+        subtitle streams are mapped). If ffprobe also identified a dense
+        audio/video pacing stream, its packet timestamps are streamed via
+        ``mkvtimestamp_v2`` so ffmpeg is stopped as soon as the container
+        passes the cap -- preventing sparse or silent subtitle tracks from
+        forcing a full read to EOF on remote/streaming inputs.
         """
+        limit: Optional[float] = (
+            float(self.start_seconds + self.max_duration_seconds)
+            if self.max_duration_seconds is not None
+            else None
+        )
+        pacing_stream: Optional[str] = (
+            getattr(self, "_last_probe_pacing_stream_", None)
+            if limit is not None
+            else None
+        )
+        limit_str: Optional[str] = (
+            str(timedelta(seconds=limit)) if limit is not None else None
+        )
         with tempfile.TemporaryDirectory(prefix="ffsubsync_subs_") as tmpdir:
             ffmpeg_args = [
                 ffmpeg_bin_path(
@@ -675,23 +730,96 @@ class VideoSpeechTransformer(TransformerMixin):
                 "-loglevel",
                 "fatal",
                 "-nostdin",
+                "-i",
+                fname,
             ]
-            if self.max_duration_seconds is not None:
-                limit = self.start_seconds + self.max_duration_seconds
-                ffmpeg_args.extend(["-t", str(timedelta(seconds=limit))])
-            ffmpeg_args.extend(["-i", fname])
+            if pacing_stream is not None:
+                ffmpeg_args.extend(
+                    [
+                        "-map",
+                        pacing_stream,
+                        "-c",
+                        "copy",
+                        "-flush_packets",
+                        "1",
+                        "-f",
+                        "mkvtimestamp_v2",
+                        "-",
+                    ]
+                )
             out_paths: List[str] = []
             for i, stream in enumerate(streams):
                 out_path = os.path.join(tmpdir, "embedded.{}.srt".format(i))
                 out_paths.append(out_path)
-                ffmpeg_args.extend(
-                    ["-map", "{}".format(stream), "-f", "srt", out_path]
+                if limit_str is not None:
+                    ffmpeg_args.extend(
+                        [
+                            "-map",
+                            "{}".format(stream),
+                            "-t",
+                            limit_str,
+                            "-flush_packets",
+                            "1",
+                            "-f",
+                            "srt",
+                            out_path,
+                        ]
+                    )
+                else:
+                    ffmpeg_args.extend(
+                        ["-map", "{}".format(stream), "-f", "srt", out_path]
+                    )
+
+            stopped_early = False
+            if pacing_stream is not None and limit is not None:
+                popen_kwargs = subprocess_args(include_stdout=True)
+                popen_kwargs["stdin"] = subprocess.DEVNULL
+                popen_kwargs["stderr"] = subprocess.DEVNULL
+                process = subprocess.Popen(ffmpeg_args, **popen_kwargs)
+                # Leave 2s of interleaving headroom past `limit` so every
+                # subtitle packet with pts <= limit is flushed before stopping.
+                stop_ms = (limit + 2.0) * 1000.0
+                first_ts_ms: Optional[float] = None
+                try:
+                    if process.stdout is not None:
+                        for raw_line in process.stdout:
+                            line = raw_line.decode("ascii", errors="ignore").strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            try:
+                                ts_ms = float(line)
+                            except ValueError:
+                                continue
+                            if first_ts_ms is None:
+                                first_ts_ms = ts_ms
+                            if ts_ms - first_ts_ms >= stop_ms:
+                                stopped_early = True
+                                try:
+                                    process.terminate()
+                                except OSError:
+                                    pass
+                                break
+                finally:
+                    if process.stdout is not None:
+                        try:
+                            process.stdout.close()
+                        except OSError:
+                            pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+                        process.wait()
+            else:
+                process = subprocess.Popen(
+                    ffmpeg_args, **subprocess_args(include_stdout=True)
                 )
-            process = subprocess.Popen(
-                ffmpeg_args, **subprocess_args(include_stdout=True)
-            )
-            process.communicate()
-            if process.returncode != 0:
+                process.communicate()
+
+            if not stopped_early and process.returncode != 0:
                 return None
             buffers: List[Tuple[str, io.BytesIO]] = []
             for stream, out_path in zip(streams, out_paths):
@@ -712,6 +840,11 @@ class VideoSpeechTransformer(TransformerMixin):
         ``(stream, buffer)`` pairs.
         """
         buffers: List[Tuple[str, io.BytesIO]] = []
+        limit_str: Optional[str] = (
+            str(timedelta(seconds=self.start_seconds + self.max_duration_seconds))
+            if self.max_duration_seconds is not None
+            else None
+        )
         for stream in streams:
             ffmpeg_args = [
                 ffmpeg_bin_path(
@@ -720,21 +853,14 @@ class VideoSpeechTransformer(TransformerMixin):
                 "-loglevel",
                 "fatal",
                 "-nostdin",
+                "-i",
+                fname,
+                "-map",
+                "{}".format(stream),
             ]
-            if self.max_duration_seconds is not None:
-                limit = self.start_seconds + self.max_duration_seconds
-                ffmpeg_args.extend(["-t", str(timedelta(seconds=limit))])
-            ffmpeg_args.extend(
-                [
-                    "-i",
-                    fname,
-                    "-map",
-                    "{}".format(stream),
-                    "-f",
-                    "srt",
-                    "-",
-                ]
-            )
+            if limit_str is not None:
+                ffmpeg_args.extend(["-t", limit_str])
+            ffmpeg_args.extend(["-f", "srt", "-"])
             process = subprocess.Popen(
                 ffmpeg_args, **subprocess_args(include_stdout=True)
             )
@@ -1025,6 +1151,7 @@ class VideoSpeechTransformer(TransformerMixin):
     def fit(self, fname: str, *_) -> "VideoSpeechTransformer":
         self.used_embedded_subs_ = False
         self.reference_source_ = None
+        self._last_probe_pacing_stream_ = None
         self._audio_fallback_cache_ = None
         if "subs" in self.vad and (
             self.ref_stream is None or self.ref_stream.startswith("0:s:")

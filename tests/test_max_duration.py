@@ -81,7 +81,7 @@ def test_make_reference_pipe_threads_max_duration_into_pgs_transformer():
     assert transformer.max_duration_seconds == 900.0
 
 
-def test_embedded_subs_extraction_passes_input_side_t_when_max_duration_set():
+def test_embedded_subs_extraction_passes_output_side_t_when_max_duration_set():
     captured_cmds = []
 
     def fake_popen(cmd, **kwargs):
@@ -93,15 +93,232 @@ def test_embedded_subs_extraction_passes_input_side_t_when_max_duration_set():
 
     t = _transformer(vad="subs_then_webrtc", start_seconds=10, max_duration_seconds=900)
     with patch("ffsubsync.speech_transformers.subprocess.Popen", side_effect=fake_popen):
-        t._extract_embedded_subs_single_pass("http://localhost/movie.mkv", ["0:s:0"])
-        t._extract_embedded_subs_per_stream("http://localhost/movie.mkv", ["0:s:0"])
+        t._extract_embedded_subs_single_pass(
+            "http://localhost/movie.mkv", ["0:2", "0:3"]
+        )
+        t._extract_embedded_subs_per_stream("http://localhost/movie.mkv", ["0:2"])
 
     assert len(captured_cmds) == 2
     expected_t = str(timedelta(seconds=910))
-    for cmd in captured_cmds:
-        assert "-t" in cmd
-        assert cmd.index("-t") < cmd.index("-i")
-        assert cmd[cmd.index("-t") + 1] == expected_t
+    # Single-pass: output-side -t after -i for every mapped subtitle stream
+    single_cmd = captured_cmds[0]
+    i_idx = single_cmd.index("-i")
+    t_positions = [idx for idx, tok in enumerate(single_cmd) if tok == "-t"]
+    assert len(t_positions) == 2
+    for pos in t_positions:
+        assert pos > i_idx
+        assert single_cmd[pos + 1] == expected_t
+
+    # Per-stream: output-side -t after -i
+    per_cmd = captured_cmds[1]
+    assert "-t" in per_cmd
+    assert per_cmd.index("-t") > per_cmd.index("-i")
+    assert per_cmd[per_cmd.index("-t") + 1] == expected_t
+
+
+def test_embedded_subs_single_pass_stops_early_via_pacing_stream():
+    import io
+
+    captured_cmds = []
+    terminated = []
+    sample_srt = (
+        b"1\n00:00:02,000 --> 00:00:04,000\nHello world\n\n"
+        b"2\n00:00:18,000 --> 00:00:19,500\nStill inside window\n\n"
+    )
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        # Write sample SRT into the first subtitle output file to simulate -flush_packets 1
+        out_path = cmd[-1]
+        with open(out_path, "wb") as f:
+            f.write(sample_srt)
+
+        class _PacedProc:
+            returncode = 1  # Windows terminate() sets non-zero exit code
+
+            def __init__(self):
+                self.stdout = io.BytesIO(
+                    b"# timecode format v2\n0.000\n10000.000\n22500.000\n90000.000\n"
+                )
+
+            def terminate(self):
+                terminated.append(True)
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        return _PacedProc()
+
+    t = _transformer(vad="subs_then_webrtc", start_seconds=0, max_duration_seconds=20)
+    t._last_probe_pacing_stream_ = "0:1"
+    with patch("ffsubsync.speech_transformers.subprocess.Popen", side_effect=fake_popen):
+        buffers = t._extract_embedded_subs_single_pass(
+            "http://localhost/movie.mkv", ["0:2"]
+        )
+
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "mkvtimestamp_v2" in cmd
+    assert "-flush_packets" in cmd
+    assert terminated == [True]
+    assert buffers is not None and len(buffers) == 1
+    assert buffers[0][0] == "0:2"
+    assert buffers[0][1].getvalue() == sample_srt
+
+
+def test_embedded_subs_partial_http_stream_never_reads_past_max_duration(tmp_path):
+    """Real-ffmpeg regression test: embedded subtitle extraction with
+    ``max_duration_seconds`` over a partial HTTP Range stream (only first 25%
+    + footer available, middle blocks) must finish immediately even when an
+    additional sparse subtitle track has no cues after the cap.
+    """
+    import http.server
+    import os
+    import shutil
+    import subprocess
+    import threading
+    import pytest
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        local_dir = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""), "ffblindsubsync"
+        )
+        cand_ff = os.path.join(local_dir, "ffmpeg.exe")
+        cand_fp = os.path.join(local_dir, "ffprobe.exe")
+        if os.path.isfile(cand_ff) and os.path.isfile(cand_fp):
+            ffmpeg_bin, ffprobe_bin = cand_ff, cand_fp
+        else:
+            pytest.skip("ffmpeg/ffprobe not available")
+
+    ffmpeg_dir = os.path.dirname(ffmpeg_bin)
+    full_srt = tmp_path / "full.srt"
+    full_lines = []
+    for i in range(1, 58):
+        s = i * 2
+        full_lines.append(
+            "%d\n00:%02d:%02d,000 --> 00:%02d:%02d,000\nDialogue line %d\n"
+            % (i, s // 60, s % 60, (s + 1) // 60, (s + 1) % 60, i)
+        )
+    full_srt.write_text("\n".join(full_lines), encoding="utf-8")
+
+    early_only_srt = tmp_path / "early_only.srt"
+    early_only_srt.write_text(
+        "1\n00:00:02,000 --> 00:00:04,000\nOnly early cue\n",
+        encoding="utf-8",
+    )
+
+    mkv_path = tmp_path / "streaming_movie.mkv"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=120",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:d=120:r=24",
+            "-i",
+            str(full_srt),
+            "-i",
+            str(early_only_srt),
+            "-map",
+            "1:v",
+            "-map",
+            "0:a",
+            "-map",
+            "2:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "800k",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-c:s",
+            "srt",
+            str(mkv_path),
+        ],
+        check=True,
+    )
+
+    fsize = mkv_path.stat().st_size
+    buf_end = int(fsize * 0.30)
+    footer_start = max(buf_end + 1, fsize - 256 * 1024)
+    stalled = {"hit": False}
+    stop_stall = threading.Event()
+
+    class _PartialTorrentHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            start, end = 0, fsize - 1
+            if rng and rng.startswith("bytes="):
+                parts = rng[6:].split("-")
+                start = int(parts[0]) if parts[0] else 0
+                end = int(parts[1]) if parts[1] else fsize - 1
+            length = end - start + 1
+            self.send_response(206 if rng else 200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if rng:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, fsize))
+            self.end_headers()
+            pos = start
+            with open(mkv_path, "rb") as f:
+                f.seek(start)
+                try:
+                    while pos <= end:
+                        if buf_end <= pos < footer_start:
+                            stalled["hit"] = True
+                            stop_stall.wait(timeout=3.0)
+                            break
+                        want = min(16 * 1024, end - pos + 1)
+                        if pos < buf_end:
+                            want = min(want, buf_end - pos)
+                        chunk = f.read(want)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        pos += len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PartialTorrentHandler)
+    url = "http://127.0.0.1:%d/streaming_movie.mkv" % srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        t = _transformer(
+            vad="subs_then_webrtc",
+            max_duration_seconds=20.0,
+            ffmpeg_path=ffmpeg_dir,
+            min_embedded_subtitle_cues=5,
+        )
+        t.fit(url)
+        assert stalled["hit"] is False
+        assert t.used_embedded_subs_ is True
+        assert t.reference_source_ == "embedded_text"
+        speech = t.transform()
+        assert len(speech) <= int(22.0 * SAMPLE_RATE)
+        assert float(np.sum(speech > 0)) > 0
+    finally:
+        stop_stall.set()
+        srv.shutdown()
 
 
 def test_pgs_and_dvd_ffprobe_pass_read_intervals_and_clip_timings():
