@@ -573,6 +573,8 @@ def _score_timeline_coverage(
     durs: np.ndarray,
     ref: Optional[np.ndarray],
     sample_rate: int,
+    *,
+    allow_overflow: bool = False,
 ) -> float:
     """Measure how well synced subtitles cover the reference speech timeline."""
     if not cues:
@@ -615,12 +617,14 @@ def _score_timeline_coverage(
         ],
     )
 
-    # Penalize cues running well beyond the end of the reference media.
-    overflow_limit = float(ref_len) + 10.0 * sample_rate
-    overflow_cues = int(np.sum(ends[use_idx] > overflow_limit))
-    if overflow_cues > 0:
-        overflow_frac = float(overflow_cues) / float(len(use_idx))
-        score -= min(40.0, overflow_frac * 200.0)
+    # Penalize cues running well beyond the end of the reference media (unless
+    # the reference itself was intentionally truncated via --max-duration-seconds).
+    if not allow_overflow:
+        overflow_limit = float(ref_len) + 10.0 * sample_rate
+        overflow_cues = int(np.sum(ends[use_idx] > overflow_limit))
+        if overflow_cues > 0:
+            overflow_frac = float(overflow_cues) / float(len(use_idx))
+            score -= min(40.0, overflow_frac * 200.0)
 
     # Catch sparse forced/signs tracks matched against a long full-length movie.
     ref_dur_s = float(ref_len) / float(sample_rate)
@@ -809,6 +813,7 @@ def compute_quality_metrics(
     sub_format: str = "srt",
     reference_kind: str = "audio",
     profile_offset_seconds: float = 0.0,
+    partial_reference: bool = False,
 ) -> Dict[str, Any]:
     """Compute final 0-100 ``sync`` and ``subtitle`` quality badges.
 
@@ -861,8 +866,28 @@ def compute_quality_metrics(
         padded = None
         ref_len = 0
 
+    if has_ref and partial_reference and n_cues > 0:
+        # Scope reference-relative sync and coverage metrics to cues inside the
+        # truncated reference window so cues later in the movie do not look
+        # unsynced or out-of-bounds.
+        in_win = (starts < float(ref_len)) & (ends > 0.0)
+        win_idx = np.flatnonzero(in_win)
+        eval_cues = [cues[int(i)] for i in win_idx]
+        eval_starts = np.maximum(starts[win_idx], 0.0)
+        eval_ends = np.minimum(ends[win_idx], float(ref_len))
+        eval_is_speech = is_speech[win_idx]
+        eval_durs = np.maximum(eval_ends - eval_starts, 0.0)
+        eval_guards = np.minimum(eval_durs, float(_MAX_GUARD_SAMPLES))
+    else:
+        eval_cues = cues
+        eval_starts = starts
+        eval_ends = ends
+        eval_is_speech = is_speech
+        eval_durs = durs
+        eval_guards = guards
+
     # ---- Sync confidence ----
-    if not has_ref or n_cues == 0:
+    if not has_ref or len(eval_cues) == 0:
         overlap_score = 0.0
         consistency_score = 0.0
         peak_score = 0.0
@@ -871,11 +896,11 @@ def compute_quality_metrics(
     else:
         assert ref is not None and padded is not None
         overlap_score, _ = _score_overlap_and_edges(
-            starts,
-            ends,
-            guards,
-            is_speech,
-            durs,
+            eval_starts,
+            eval_ends,
+            eval_guards,
+            eval_is_speech,
+            eval_durs,
             padded,
             pad,
             ref_len,
@@ -887,10 +912,10 @@ def compute_quality_metrics(
         profile_offset_samples = float(profile_offset_seconds) * float(sample_rate)
         consistency_score = _score_temporal_consistency(
             ref,
-            starts - profile_offset_samples,
-            ends - profile_offset_samples,
-            is_speech,
-            durs,
+            eval_starts - profile_offset_samples,
+            eval_ends - profile_offset_samples,
+            eval_is_speech,
+            eval_durs,
             sample_rate,
             fallback_overlap_score=overlap_score,
         )
@@ -902,11 +927,11 @@ def compute_quality_metrics(
             n_split_segments=n_split_segments,
         )
         integrity_score = _score_sync_integrity(
-            starts,
-            ends,
-            guards,
-            is_speech,
-            durs,
+            eval_starts,
+            eval_ends,
+            eval_guards,
+            eval_is_speech,
+            eval_durs,
             padded,
             pad,
             ref_len,
@@ -946,7 +971,14 @@ def compute_quality_metrics(
         sub_total = 0.0
     else:
         cov_score = _score_timeline_coverage(
-            cues, starts, ends, is_speech, durs, ref, sample_rate
+            eval_cues,
+            eval_starts,
+            eval_ends,
+            eval_is_speech,
+            eval_durs,
+            ref,
+            sample_rate,
+            allow_overflow=partial_reference,
         )
         cps_score = _score_reading_speed(cues, is_speech)
         timing_score = _score_timing_hygiene(cues, is_speech, sub_format=sub_format)

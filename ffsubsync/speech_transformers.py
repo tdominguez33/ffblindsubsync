@@ -675,9 +675,11 @@ class VideoSpeechTransformer(TransformerMixin):
                 "-loglevel",
                 "fatal",
                 "-nostdin",
-                "-i",
-                fname,
             ]
+            if self.max_duration_seconds is not None:
+                limit = self.start_seconds + self.max_duration_seconds
+                ffmpeg_args.extend(["-t", str(timedelta(seconds=limit))])
+            ffmpeg_args.extend(["-i", fname])
             out_paths: List[str] = []
             for i, stream in enumerate(streams):
                 out_path = os.path.join(tmpdir, "embedded.{}.srt".format(i))
@@ -718,14 +720,21 @@ class VideoSpeechTransformer(TransformerMixin):
                 "-loglevel",
                 "fatal",
                 "-nostdin",
-                "-i",
-                fname,
-                "-map",
-                "{}".format(stream),
-                "-f",
-                "srt",
-                "-",
             ]
+            if self.max_duration_seconds is not None:
+                limit = self.start_seconds + self.max_duration_seconds
+                ffmpeg_args.extend(["-t", str(timedelta(seconds=limit))])
+            ffmpeg_args.extend(
+                [
+                    "-i",
+                    fname,
+                    "-map",
+                    "{}".format(stream),
+                    "-f",
+                    "srt",
+                    "-",
+                ]
+            )
             process = subprocess.Popen(
                 ffmpeg_args, **subprocess_args(include_stdout=True)
             )
@@ -804,7 +813,13 @@ class VideoSpeechTransformer(TransformerMixin):
         audio_lang = getattr(self, "_last_probe_audio_lang_", "")
         stream_meta = getattr(self, "_last_probe_sub_meta_", None) or {}
         max_cues = max(entry[1] for entry in embedded_subs)
-        full_cue_floor = max(200, int(0.4 * max_cues))
+        if self.max_duration_seconds is not None:
+            base_full_floor = max(
+                15, int(200 * min(1.0, self.max_duration_seconds / 3600.0))
+            )
+        else:
+            base_full_floor = 200
+        full_cue_floor = max(base_full_floor, int(0.4 * max_cues))
 
         def _embedded_rank(
             entry: Tuple[str, int, float, float, SubtitleSpeechTransformer]
@@ -826,11 +841,24 @@ class VideoSpeechTransformer(TransformerMixin):
             )
 
         stream, num_cues, _, _, subs_to_use = max(embedded_subs, key=_embedded_rank)
-        if self.ref_stream is None and num_cues < self.min_embedded_subtitle_cues:
+        if (
+            self.max_duration_seconds is not None
+            and self.min_embedded_subtitle_cues > 0
+        ):
+            scaled_min = int(
+                self.min_embedded_subtitle_cues
+                * min(1.0, self.max_duration_seconds / 1800.0)
+            )
+            effective_min_cues = min(
+                self.min_embedded_subtitle_cues, max(10, scaled_min)
+            )
+        else:
+            effective_min_cues = self.min_embedded_subtitle_cues
+        if self.ref_stream is None and num_cues < effective_min_cues:
             raise ValueError(
                 "best embedded subtitle stream {} has only {} cues "
                 "(< {}); falling back to bitmap/audio".format(
-                    stream, num_cues, self.min_embedded_subtitle_cues
+                    stream, num_cues, effective_min_cues
                 )
             )
         logger.info(
@@ -1021,6 +1049,7 @@ class VideoSpeechTransformer(TransformerMixin):
                             pgs = PGSSpeechTransformer(
                                 sample_rate=self.sample_rate,
                                 start_seconds=self.start_seconds,
+                                max_duration_seconds=self.max_duration_seconds,
                                 ffmpeg_path=self.ffmpeg_path,
                                 ref_stream=pgs_stream,
                                 gui_mode=self.gui_mode,
@@ -1031,7 +1060,14 @@ class VideoSpeechTransformer(TransformerMixin):
                                 self.sample_rate
                             )
                             num_timings = getattr(pgs, "num_timings_", 0)
-                            if active_sec >= 50.0 and num_timings >= 20:
+                            if self.max_duration_seconds is not None:
+                                dur_scale = min(1.0, self.max_duration_seconds / 1800.0)
+                                min_active_sec = max(10.0, 50.0 * dur_scale)
+                                min_timings = max(8, int(20 * dur_scale))
+                            else:
+                                min_active_sec = 50.0
+                                min_timings = 20
+                            if active_sec >= min_active_sec and num_timings >= min_timings:
                                 if codec_name == "hdmv_pgs_subtitle":
                                     kind_label = "PGS"
                                 elif codec_name == "dvb_subtitle":
@@ -2019,6 +2055,7 @@ def _get_dvd_timings_via_ffprobe(
     gui_mode: bool = False,
     progress_handler: Optional[Callable[[ProgressInfo], None]] = None,
     total_seconds: Optional[float] = None,
+    max_end_seconds: Optional[float] = None,
 ) -> Optional[List[Tuple[float, float]]]:
     """Read DVD (VobSub) subtitle timings by letting ffprobe decode the stream.
 
@@ -2031,26 +2068,34 @@ def _get_dvd_timings_via_ffprobe(
         "ffprobe", gui_mode, ffmpeg_resources_path=ffmpeg_path
     )
     probe_stream = stream[2:] if stream.startswith("0:") else stream
+    read_interval = (
+        "%+{}".format(max_end_seconds) if max_end_seconds is not None else None
+    )
     frames: List[Dict[str, Any]]
     if progress_handler is not None:
         if total_seconds is None:
             total_seconds = _probe_media_duration(
                 fname, ffmpeg_path=ffmpeg_path, gui_mode=gui_mode
             )
+        if max_end_seconds is not None and total_seconds is not None:
+            total_seconds = min(total_seconds, max_end_seconds)
+        ffprobe_args = [
+            "-v",
+            "error",
+            "-show_frames",
+            "-select_streams",
+            probe_stream,
+            "-show_entries",
+            "subtitle=pts_time,start_display_time,end_display_time,num_rects",
+            "-of",
+            "compact=p=0:nk=0",
+        ]
+        if read_interval is not None:
+            ffprobe_args.extend(["-read_intervals", read_interval])
+        ffprobe_args.append(fname)
         streamed = _stream_ffprobe_compact(
             ffprobe_cmd,
-            [
-                "-v",
-                "error",
-                "-show_frames",
-                "-select_streams",
-                probe_stream,
-                "-show_entries",
-                "subtitle=pts_time,start_display_time,end_display_time,num_rects",
-                "-of",
-                "compact=p=0:nk=0",
-                fname,
-            ],
+            ffprobe_args,
             total_seconds=total_seconds,
             progress_handler=progress_handler,
         )
@@ -2058,16 +2103,18 @@ def _get_dvd_timings_via_ffprobe(
             return None
         frames = streamed
     else:
+        probe_kwargs: Dict[str, Any] = {
+            "cmd": ffprobe_cmd,
+            "show_frames": None,
+            "select_streams": probe_stream,
+            "show_entries": (
+                "subtitle=pts_time,start_display_time,end_display_time,num_rects"
+            ),
+        }
+        if read_interval is not None:
+            probe_kwargs["read_intervals"] = read_interval
         try:
-            probe_data = ffmpeg.probe(
-                fname,
-                cmd=ffprobe_cmd,
-                show_frames=None,
-                select_streams=probe_stream,
-                show_entries=(
-                    "subtitle=pts_time,start_display_time,end_display_time,num_rects"
-                ),
-            )
+            probe_data = ffmpeg.probe(fname, **probe_kwargs)
         except Exception:
             return None
         frames = probe_data.get("frames", [])
@@ -2093,6 +2140,10 @@ def _get_dvd_timings_via_ffprobe(
         end = pts_time + end_offset
         if i + 1 < len(captions):
             end = min(end, captions[i + 1][0])
+        if max_end_seconds is not None:
+            if start >= max_end_seconds:
+                continue
+            end = min(end, max_end_seconds)
         if end > start:
             results.append((start, end))
 
@@ -2181,6 +2232,7 @@ def _get_pgs_timings_via_ffprobe(
     gui_mode: bool = False,
     progress_handler: Optional[Callable[[ProgressInfo], None]] = None,
     total_seconds: Optional[float] = None,
+    max_end_seconds: Optional[float] = None,
 ) -> Optional[List[Tuple[float, float]]]:
     """Read PGS timings from container metadata using ffprobe.
 
@@ -2198,44 +2250,63 @@ def _get_pgs_timings_via_ffprobe(
     # ffprobe -select_streams does not accept the "0:" input-index prefix;
     # strip it so "0:s:0" → "s:0" and "0:3" → "3".
     probe_stream = stream[2:] if stream.startswith("0:") else stream
+    read_interval = (
+        "%+{}".format(max_end_seconds) if max_end_seconds is not None else None
+    )
+    timings: Optional[List[Tuple[float, float]]]
     if progress_handler is not None:
         if total_seconds is None:
             total_seconds = _probe_media_duration(
                 fname, ffmpeg_path=ffmpeg_path, gui_mode=gui_mode
             )
+        if max_end_seconds is not None and total_seconds is not None:
+            total_seconds = min(total_seconds, max_end_seconds)
+        ffprobe_args = [
+            "-v",
+            "error",
+            "-show_packets",
+            "-select_streams",
+            probe_stream,
+            "-show_entries",
+            "packet=pts_time,duration_time,size",
+            "-of",
+            "compact=p=0:nk=0",
+        ]
+        if read_interval is not None:
+            ffprobe_args.extend(["-read_intervals", read_interval])
+        ffprobe_args.append(fname)
         streamed = _stream_ffprobe_compact(
             ffprobe_cmd,
-            [
-                "-v",
-                "error",
-                "-show_packets",
-                "-select_streams",
-                probe_stream,
-                "-show_entries",
-                "packet=pts_time,duration_time,size",
-                "-of",
-                "compact=p=0:nk=0",
-                fname,
-            ],
+            ffprobe_args,
             total_seconds=total_seconds,
             progress_handler=progress_handler,
         )
         if streamed is None:
             return None
-        return _parse_pgs_timings_from_packets(streamed)
+        timings = _parse_pgs_timings_from_packets(streamed)
+    else:
+        probe_kwargs: Dict[str, Any] = {
+            "cmd": ffprobe_cmd,
+            "show_packets": None,
+            "select_streams": probe_stream,
+            "show_entries": "packet=pts_time,duration_time,size",
+        }
+        if read_interval is not None:
+            probe_kwargs["read_intervals"] = read_interval
+        try:
+            probe_data = ffmpeg.probe(fname, **probe_kwargs)
+        except Exception:
+            return None
+        timings = _parse_pgs_timings_from_packets(probe_data.get("packets", []))
 
-    try:
-        probe_data = ffmpeg.probe(
-            fname,
-            cmd=ffprobe_cmd,
-            show_packets=None,
-            select_streams=probe_stream,
-            show_entries="packet=pts_time,duration_time,size",
-        )
-    except Exception:
-        return None
-
-    return _parse_pgs_timings_from_packets(probe_data.get("packets", []))
+    if timings is None or max_end_seconds is None:
+        return timings
+    clipped = [
+        (s, min(e, max_end_seconds))
+        for s, e in timings
+        if s < max_end_seconds and min(e, max_end_seconds) > s
+    ]
+    return clipped or None
 
 
 class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
@@ -2275,10 +2346,12 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
         ref_stream: Optional[str] = None,
         gui_mode: bool = False,
         progress_handler: Optional[Callable[[ProgressInfo], None]] = None,
+        max_duration_seconds: Optional[float] = None,
     ) -> None:
         super(PGSSpeechTransformer, self).__init__()
         self.sample_rate: int = sample_rate
         self.start_seconds: int = start_seconds
+        self.max_duration_seconds: Optional[float] = max_duration_seconds
         self.ffmpeg_path: Optional[str] = ffmpeg_path
         self.ref_stream: Optional[str] = ref_stream
         self.gui_mode: bool = gui_mode
@@ -2312,6 +2385,11 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
             stream,
             fname,
         )
+        max_end_seconds: Optional[float] = (
+            self.start_seconds + self.max_duration_seconds
+            if self.max_duration_seconds is not None
+            else None
+        )
         if codec == "dvd_subtitle":
             timings = _get_dvd_timings_via_ffprobe(
                 fname,
@@ -2320,6 +2398,7 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
                 self.gui_mode,
                 progress_handler=self.progress_handler,
                 total_seconds=total_seconds,
+                max_end_seconds=max_end_seconds,
             )
             if timings is None:
                 timings = _get_pgs_timings_via_ffprobe(
@@ -2329,6 +2408,7 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
                     self.gui_mode,
                     progress_handler=self.progress_handler,
                     total_seconds=total_seconds,
+                    max_end_seconds=max_end_seconds,
                 )
         else:
             timings = _get_pgs_timings_via_ffprobe(
@@ -2338,6 +2418,7 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
                 self.gui_mode,
                 progress_handler=self.progress_handler,
                 total_seconds=total_seconds,
+                max_end_seconds=max_end_seconds,
             )
         if timings is None:
             raise ValueError(

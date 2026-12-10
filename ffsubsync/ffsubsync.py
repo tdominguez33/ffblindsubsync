@@ -564,7 +564,9 @@ def _sync_single_subtitle(
     try:
         skip_sync = args.skip_sync or reference_pipe is None
         skip_infer_framerate_ratio = (
-            args.skip_infer_framerate_ratio or reference_pipe is None
+            args.skip_infer_framerate_ratio
+            or reference_pipe is None
+            or getattr(args, "max_duration_seconds", None) is not None
         )
         resolved_srtout = srtout if srtout is not None else _resolve_srtout(args, srtin)
         srt_pipe_maker = get_srt_pipe_maker(args, srtin)
@@ -1027,6 +1029,9 @@ def _sync_single_subtitle(
                     sub_format=getattr(out_subs, "_sub_format", "srt"),
                     reference_kind=reference_kind,
                     profile_offset_seconds=profile_offset_seconds,
+                    partial_reference=(
+                        getattr(args, "max_duration_seconds", None) is not None
+                    ),
                 )
                 s_q = quality["sync"]
                 sub_q = quality["subtitle"]
@@ -1306,6 +1311,9 @@ def make_reference_pipe(
                     PGSSpeechTransformer(
                         sample_rate=SAMPLE_RATE,
                         start_seconds=args.start_seconds,
+                        max_duration_seconds=getattr(
+                            args, "max_duration_seconds", None
+                        ),
                         ffmpeg_path=args.ffmpeg_path,
                         ref_stream=resolved_stream,
                         gui_mode=args.gui_mode,
