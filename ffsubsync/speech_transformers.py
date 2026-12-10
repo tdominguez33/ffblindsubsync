@@ -2358,8 +2358,10 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
         self.progress_handler: Optional[Callable[[ProgressInfo], None]] = progress_handler
         self.pgs_speech_results_: Optional[np.ndarray] = None
         self.num_timings_: int = 0
+        self.reference_source_: Optional[str] = None
 
     def fit(self, fname: str, *_) -> "PGSSpeechTransformer":
+        self.reference_source_ = None
         if self.ref_stream is None:
             stream = find_pgs_stream(fname, self.ffmpeg_path, self.gui_mode)
             if stream is None:
@@ -2459,6 +2461,12 @@ class PGSSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMixin):
 
         self.pgs_speech_results_ = samples
         self.fit_boundaries(self.pgs_speech_results_)
+        if codec == "dvd_subtitle":
+            self.reference_source_ = "vobsub"
+        elif codec == "dvb_subtitle":
+            self.reference_source_ = "dvb"
+        else:
+            self.reference_source_ = "pgs"
         logger.info(
             "total PGS subtitle frames: %d", int(np.sum(self.pgs_speech_results_))
         )

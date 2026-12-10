@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 import argparse
 from datetime import datetime
+import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -558,8 +560,10 @@ def _sync_single_subtitle(
         "best_peak_snr": None,
         "best_peak_margin": None,
         "low_quality_reasons": [],
+        "reference_source": _resolve_reference_source(reference_pipe),
         "error": None,
     }
+    candidate_reference_source: Optional[str] = candidate["reference_source"]
     sync_was_successful = True
     try:
         skip_sync = args.skip_sync or reference_pipe is None
@@ -730,6 +734,7 @@ def _sync_single_subtitle(
                     )
                     if "audio" in cand_label.lower() or "center channel" in cand_label.lower():
                         reference_kind = "audio"
+                        candidate_reference_source = "audio"
                 else:
                     logger.info(
                         "keeping primary alignment over %s (peak SNR %.2f vs %.2f)",
@@ -796,6 +801,7 @@ def _sync_single_subtitle(
                     "best_peak_snr": best_peak_snr,
                     "best_peak_margin": best_peak_margin,
                     "low_quality_reasons": low_quality_reasons,
+                    "reference_source": candidate_reference_source,
                     "output_path": written_path,
                 }
             )
@@ -1078,6 +1084,7 @@ def _sync_single_subtitle(
                 "best_score": best_score,
                 "best_peak_snr": best_peak_snr,
                 "best_peak_margin": best_peak_margin,
+                "reference_source": candidate_reference_source,
                 "output_path": written_path,
             }
         )
@@ -1146,7 +1153,14 @@ def try_sync(
             keep_in_memory=False,
         )
         sync_was_successful = bool(cand["sync_was_successful"]) and not cand.get("error")
-        if not cand.get("error") and not cand.get("low_quality_reasons"):
+        if cand.get("reference_source") is not None:
+            result["reference_source"] = cand["reference_source"]
+        if cand.get("error"):
+            result["error"] = cand["error"]
+        elif cand.get("low_quality_reasons"):
+            result["output_path"] = cand.get("output_path")
+            result["low_quality_reasons"] = cand["low_quality_reasons"]
+        else:
             result["offset_seconds"] = cand["offset_seconds"]
             result["framerate_scale_factor"] = cand["framerate_scale_factor"]
             result["split_segments"] = cand["split_segments"]
@@ -1156,6 +1170,7 @@ def try_sync(
             result["profile_offset_seconds"] = cand["profile_offset_seconds"]
             result["quality"] = cand["quality"]
             result["overall_score"] = cand["overall_score"]
+            result["output_path"] = cand.get("output_path")
         result["sync_was_successful"] = sync_was_successful
         return sync_was_successful
 
@@ -1251,7 +1266,7 @@ def try_sync(
     table = format_ranking_table(ranked)
     for line in table.splitlines():
         logger.info("%s", line)
-    if rank_only and not in_memory_only:
+    if rank_only and not in_memory_only and not getattr(args, "json", False):
         print(table)
 
     public_candidates: List[Dict[str, Any]] = []
@@ -1279,6 +1294,8 @@ def try_sync(
         result["quality"] = best.get("quality")
         result["overall_score"] = best.get("overall_score", 0)
         result["output_path"] = best.get("output_path")
+        if best.get("reference_source") is not None:
+            result["reference_source"] = best["reference_source"]
 
     if args.overwrite_input or save_all or auto_srtout:
         sync_was_successful = bool(ranked) and all(
@@ -1595,6 +1612,31 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("cannot combine --rank-only with --save-all")
     if save_all and args.overwrite_input:
         raise ValueError("cannot combine --save-all with --overwrite-input")
+    if getattr(args, "json", False):
+        if args.extract_subs_from_stream is not None:
+            raise ValueError(
+                "cannot combine --json with --extract-subs-from-stream"
+            )
+        if args.gui_mode or args.vlc_mode:
+            raise ValueError(
+                "cannot combine --json with --gui-mode or --vlc-mode"
+            )
+        is_multi = (
+            bool(args.srtin and len(args.srtin) > 1)
+            or bool(getattr(args, "_expanded_from_dir", False))
+            or rank_only
+        )
+        writes_sub_to_stdout = (
+            not is_multi
+            and args.srtout is None
+            and not args.overwrite_input
+            and not bool(getattr(args, "auto_srtout", False))
+        )
+        if writes_sub_to_stdout:
+            raise ValueError(
+                "cannot use --json when subtitle output is written to stdout; "
+                "specify -o/--srtout, --overwrite-input, --rank-only, or --json-output <path>"
+            )
     if args.overwrite_input:
         if args.extract_subs_from_stream is not None:
             raise ValueError(
@@ -1701,6 +1743,18 @@ def validate_file_permissions(args: argparse.Namespace) -> None:
                 "unable to write test case file archive %s (try checking permissions)"
                 % npy_savename
             )
+    json_output = getattr(args, "json_output", None)
+    if json_output:
+        if os.path.isdir(json_output):
+            raise ValueError(
+                "unable to write JSON output to directory: %s" % json_output
+            )
+        if os.path.exists(json_output) and not os.access(json_output, os.W_OK):
+            raise ValueError(
+                error_string_template.format(
+                    action="write JSON output", file=json_output
+                )
+            )
 
 
 def _setup_logging(
@@ -1720,6 +1774,74 @@ def _setup_logging(
 
 def _npy_savename(args: argparse.Namespace) -> str:
     return os.path.splitext(args.reference)[0] + ".npz"
+
+
+def _resolve_reference_source(reference_pipe: Optional[Pipeline]) -> Optional[str]:
+    if reference_pipe is None:
+        return None
+    ref_step = (
+        reference_pipe[-1]
+        if hasattr(reference_pipe, "__getitem__")
+        else reference_pipe
+    )
+    explicit = getattr(ref_step, "reference_source_", None)
+    if explicit:
+        return str(explicit)
+    if isinstance(ref_step, PGSSpeechTransformer):
+        return "pgs"
+    if isinstance(ref_step, WhisperSpeechTransformer):
+        return "whisper"
+    if isinstance(ref_step, SubtitleSpeechTransformer):
+        return "subtitles"
+    if isinstance(ref_step, DeserializeSpeechTransformer):
+        return "serialized"
+    if isinstance(ref_step, (VideoSpeechTransformer, MultiSegmentVideoSpeechTransformer)):
+        return "audio"
+    return None
+
+
+def _to_json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, dict):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(v) for v in value]
+    return str(value)
+
+
+def serialize_result_json(
+    result: Dict[str, Any], *, ensure_ascii: bool = False
+) -> str:
+    """Serialize a ``run()`` result dict to formatted, JSON-safe text."""
+    skip_keys = {"reference_pipe", "output_subs"}
+    payload: Dict[str, Any] = {}
+    for k, v in result.items():
+        if k in skip_keys:
+            continue
+        if k == "candidates" and isinstance(v, list):
+            payload[k] = [
+                _to_json_safe({ck: cv for ck, cv in cand.items() if ck not in skip_keys})
+                if isinstance(cand, dict)
+                else _to_json_safe(cand)
+                for cand in v
+            ]
+        elif k == "best_candidate" and isinstance(v, dict):
+            payload[k] = _to_json_safe(
+                {ck: cv for ck, cv in v.items() if ck not in skip_keys}
+            )
+        else:
+            payload[k] = _to_json_safe(v)
+    return json.dumps(payload, indent=2, ensure_ascii=ensure_ascii)
 
 
 def _run_impl(
@@ -1753,6 +1875,7 @@ def _run_impl(
         logger.info("...done")
     else:
         logger.info("reusing cached reference speech for '%s'", args.reference)
+    result["reference_source"] = _resolve_reference_source(reference_pipe)
     if return_reference_pipe:
         result["reference_pipe"] = reference_pipe
     if args.make_test_case or args.serialize_speech:
@@ -1842,6 +1965,8 @@ def run(
         "clipped_cues": 0,
         "alignment_profile": DEFAULT_ALIGNMENT_PROFILE,
         "profile_offset_seconds": 0.0,
+        "reference_source": None,
+        "output_path": None,
     }
     args = validate_and_transform_args(parser_or_args)
     if args is None:
@@ -1859,6 +1984,18 @@ def run(
             in_memory_only=in_memory_only,
         )
         result["sync_was_successful"] = sync_was_successful
+        if not in_memory_only:
+            json_output_path = getattr(args, "json_output", None)
+            emit_json_stdout = bool(getattr(args, "json", False))
+            if json_output_path:
+                serialized_file = serialize_result_json(result, ensure_ascii=False)
+                parent = os.path.dirname(os.path.abspath(json_output_path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(json_output_path, "w", encoding="utf-8") as jf:
+                    jf.write(serialized_file + "\n")
+            if emit_json_stdout:
+                print(serialize_result_json(result, ensure_ascii=True))
         return result
     finally:
         if log_handler is not None and log_path is not None:
@@ -1980,6 +2117,22 @@ def add_cli_only_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "Analyze and print the ranking of input subtitles without writing "
             "any output subtitle files."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "Print structured JSON sync results (scores, offset, reference source, "
+            "and candidate rankings) to stdout."
+        ),
+    )
+    parser.add_argument(
+        "--json-output",
+        default=None,
+        help=(
+            "Write structured JSON sync results (scores, offset, reference source, "
+            "and candidate rankings) to the specified file path."
         ),
     )
     parser.add_argument(
