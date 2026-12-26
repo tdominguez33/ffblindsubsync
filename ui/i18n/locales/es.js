@@ -157,6 +157,9 @@ export default {
     "quality.metric.text_integrity": "Integridad de texto",
     "quality.help.text_integrity":
       "Revisa que no haya caracteres corruptos, errores de codificación (mojibake), tildes o letras acentuadas faltantes, líneas vacías ni subtítulos duplicados.",
+    "quality.metric.line_wrapping": "Formato de líneas",
+    "quality.help.line_wrapping":
+      "Comprueba que los subtítulos respeten el formato estándar de 1–2 líneas, penalizando bloques de 3 o más líneas y cortes antinaturales.",
 
     "progress.syncing": "Sincronizando…",
     "progress.preparing": "Preparando…",

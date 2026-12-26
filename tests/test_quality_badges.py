@@ -81,6 +81,7 @@ def test_perfect_sync_and_clean_subtitles_score_high():
         "reading_speed",
         "timing_hygiene",
         "text_integrity",
+        "line_wrapping",
     }
     assert q["sync"]["score"] >= 90
     assert q["sync"]["metrics"]["temporal_consistency"] >= 95
@@ -90,6 +91,7 @@ def test_perfect_sync_and_clean_subtitles_score_high():
     assert q["subtitle"]["metrics"]["reading_speed"] >= 90
     assert q["subtitle"]["metrics"]["timing_hygiene"] == 100
     assert q["subtitle"]["metrics"]["text_integrity"] == 100
+    assert q["subtitle"]["metrics"]["line_wrapping"] == 100
 
 
 def test_temporal_inconsistency_and_drift_lower_consistency_score():
@@ -563,3 +565,222 @@ def test_diacritic_check_handles_nfd_unicode_repeated_names_and_urls():
         line + " https://example.com/watch?v=123" for line in _SPANISH_SAMPLE_LINES * 3
     ]
     assert compute_diacritic_penalty(url_lines) == 0.0
+
+
+def test_line_wrapping_penalizes_three_and_four_line_cues():
+    from ffsubsync.quality import compute_overall_score
+
+    ref, intervals = _make_irregular_timeline(n=200, seed=31)
+
+    # Clean 1-2 line subtitle scores 100 on line_wrapping.
+    clean_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "Primera línea del diálogo.\nSegunda línea normal."
+            if i % 3 == 0
+            else "Diálogo normal en una línea."
+        ),
+    )
+    q_clean = compute_quality_metrics(ref, clean_cues, best_peak_snr=18.0, best_peak_margin=9.0)
+    assert q_clean["subtitle"]["metrics"]["line_wrapping"] == 100
+    assert q_clean["subtitle"]["score"] >= 90
+
+    # Isolated 3-line cue (1/200 = 0.5%) is tolerated without false positives.
+    isolated_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "- Línea uno\n- Línea dos\n- Línea tres"
+            if i == 10
+            else "Diálogo normal en una línea."
+        ),
+    )
+    q_iso = compute_quality_metrics(ref, isolated_cues, best_peak_snr=18.0, best_peak_margin=9.0)
+    assert q_iso["subtitle"]["metrics"]["line_wrapping"] == 100
+
+    # ~6% 3-line awkward cues (e.g. 32-char hard-wrap with short orphan lines) + a couple of 4-line cues.
+    def _wrapped_text(i, _d):
+        if i % 17 == 0:
+            return "Lo juro. Todo lo que dicen que\nhice,\nno recuerdo nada."
+        if i == 50:
+            return "Diez minutos después,\nun guardia lo escoltó a la\npuerta\nprincipal."
+        return "Diálogo normal en una línea."
+
+    wrapped_cues = _cues_from_intervals(intervals, text_fn=_wrapped_text)
+    q_wrapped = compute_quality_metrics(
+        ref, wrapped_cues, best_peak_snr=18.0, best_peak_margin=9.0
+    )
+    assert q_wrapped["subtitle"]["metrics"]["line_wrapping"] < 50
+    assert q_wrapped["subtitle"]["score"] <= 69
+    assert compute_overall_score(q_clean) > compute_overall_score(q_wrapped)
+
+    # Heavy 4-line cues are penalized even more severely than 3-line cues.
+    four_line_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "Línea uno\nLínea dos\nLínea tres\nLínea cuatro"
+            if i % 10 == 0
+            else "Diálogo normal en una línea."
+        ),
+    )
+    q_four = compute_quality_metrics(
+        ref, four_line_cues, best_peak_snr=18.0, best_peak_margin=9.0
+    )
+    assert q_four["subtitle"]["metrics"]["line_wrapping"] <= 20
+    assert q_four["subtitle"]["score"] <= 45
+
+
+def test_line_wrapping_handles_html_br_ass_breaks_and_ignores_tags():
+    ref, intervals = _make_irregular_timeline(n=60, seed=37)
+
+    # HTML <br> and ASS \N count as line breaks; {\an8} / <i> tags and drawings do not add lines.
+    html_three_lines = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "<i>Primera línea</i><br>segunda<br/>tercera"
+            if i % 5 == 0
+            else "<i>Una línea limpia</i>"
+        ),
+    )
+    q_html = compute_quality_metrics(ref, html_three_lines, best_peak_snr=16.0)
+    assert q_html["subtitle"]["metrics"]["line_wrapping"] <= 20
+
+    ass_three_lines = []
+    for i, (a, b) in enumerate(intervals):
+        ev = pysubs2.SSAEvent(
+            start=int(a * 1000),
+            end=int(b * 1000),
+            text=(
+                "{\\an8}Primera línea\\Nsegunda\\Ntercera"
+                if i % 5 == 0
+                else "{\\an8}Primera línea\\Nsegunda línea"
+            ),
+            style="Default",
+        )
+        ass_three_lines.append(GenericSubtitle.wrap_inner_subtitle(ev))
+    q_ass = compute_quality_metrics(
+        ref, ass_three_lines, sub_format="ass", best_peak_snr=16.0
+    )
+    assert q_ass["subtitle"]["metrics"]["line_wrapping"] <= 20
+
+
+def test_line_wrapping_ass_drawings_three_speakers_cjk_and_empty_cues():
+    ref, intervals = _make_irregular_timeline(n=100, seed=41)
+
+    # Standard {\p1}...{\p0} and {\an7\p1}...{\p0} ASS vector drawings must NOT be penalized
+    # as 3-line cues, while {\p0} alone is still treated as normal dialogue.
+    ass_drawings = []
+    for i, (a, b) in enumerate(intervals):
+        if i % 4 == 0:
+            text = "{\\p1}m 0 0\\Nl 100 0\\Nl 100 100{\\p0}"
+        elif i % 4 == 1:
+            text = "{\\an7\\p1}m 0 0\\Nl 100 0\\Nl 100 100\\Nl 0 100{\\p0}"
+        else:
+            text = "{\\p0}Diálogo limpio\\Nen dos líneas"
+        ev = pysubs2.SSAEvent(
+            start=int(a * 1000), end=int(b * 1000), text=text, style="Default"
+        )
+        ass_drawings.append(GenericSubtitle.wrap_inner_subtitle(ev))
+    q_draw = compute_quality_metrics(
+        ref, ass_drawings, sub_format="ass", best_peak_snr=18.0
+    )
+    assert q_draw["subtitle"]["metrics"]["line_wrapping"] == 100
+    assert q_draw["subtitle"]["metrics"]["text_integrity"] == 100
+
+    # Three-speaker 3-line cues receive lighter penalty than awkward short-orphan 3-line cues.
+    three_speakers = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "- Primera persona habla bastante.\n- Segunda persona responde aquí.\n- Tercera persona interviene."
+            if i % 20 == 0
+            else "Diálogo normal."
+        ),
+    )
+    awkward_orphan = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "Todo lo que dicen que pasó ayer\nhice,\nno recuerdo nada."
+            if i % 20 == 0
+            else "Diálogo normal."
+        ),
+    )
+    q_spk = compute_quality_metrics(ref, three_speakers, best_peak_snr=18.0)
+    q_orp = compute_quality_metrics(ref, awkward_orphan, best_peak_snr=18.0)
+    assert (
+        q_spk["subtitle"]["metrics"]["line_wrapping"]
+        > q_orp["subtitle"]["metrics"]["line_wrapping"]
+    )
+
+    # Long 3-line CJK cues (>84 effective chars, no short orphan) get lighter penalty than
+    # short-orphan 3-line CJK cues.
+    cjk_long = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "これは非常に長い日本語の字幕行一\nこれは非常に長い日本語の字幕行二\nこれは非常に長い日本語の字幕行三"
+            if i % 20 == 0
+            else "普通の日本語の字幕です。"
+        ),
+    )
+    cjk_orphan = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "これは非常に長い日本語の字幕行一\nはい\nこれは非常に長い日本語の字幕行三"
+            if i % 20 == 0
+            else "普通の日本語の字幕です。"
+        ),
+    )
+    q_cjk_long = compute_quality_metrics(ref, cjk_long, best_peak_snr=18.0)
+    q_cjk_orp = compute_quality_metrics(ref, cjk_orphan, best_peak_snr=18.0)
+    assert (
+        q_cjk_long["subtitle"]["metrics"]["line_wrapping"]
+        > q_cjk_orp["subtitle"]["metrics"]["line_wrapping"]
+    )
+
+    # Empty cue list scores 0; cues whose visible lines are all empty/drawings score 100.
+    q_empty = compute_quality_metrics(ref, [], best_peak_snr=18.0)
+    assert q_empty["subtitle"]["metrics"]["line_wrapping"] == 0
+    only_drawings = _cues_from_intervals(
+        intervals[:10],
+        text_fn=lambda _i, _d: "{\\p1}m 0 0 l 50 50{\\p0}",
+    )
+    q_only_draw = compute_quality_metrics(ref, only_drawings, best_peak_snr=18.0)
+    assert q_only_draw["subtitle"]["metrics"]["line_wrapping"] == 100
+
+    # Literal '<' on line 1 and '>' on line 3 must NOT collapse intervening lines as an HTML tag.
+    angle_bracket_cues = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "x < 2\nMiddle line\ny > 1" if i % 5 == 0 else "Clean single line."
+        ),
+    )
+    q_angles = compute_quality_metrics(ref, angle_bracket_cues, best_peak_snr=18.0)
+    assert q_angles["subtitle"]["metrics"]["line_wrapping"] <= 20
+
+    # ASS tags ending in 'p' + digit (e.g. {\fsp2}) must NOT be misclassified as vector drawings.
+    fsp_cues = []
+    for i, (a, b) in enumerate(intervals):
+        text = (
+            "{\\fsp2}Primera línea\\Nsegunda\\Ntercera"
+            if i % 5 == 0
+            else "{\\fsp2}Una línea limpia"
+        )
+        ev = pysubs2.SSAEvent(
+            start=int(a * 1000), end=int(b * 1000), text=text, style="Default"
+        )
+        fsp_cues.append(GenericSubtitle.wrap_inner_subtitle(ev))
+    q_fsp = compute_quality_metrics(ref, fsp_cues, sub_format="ass", best_peak_snr=18.0)
+    assert q_fsp["subtitle"]["metrics"]["line_wrapping"] <= 20
+
+    # 3-line non-speech cues (bracketed SDH sound descriptions filtered by is_speech)
+    # are excluded when speech dialogue cues exist.
+    dlg_plus_non_speech = _cues_from_intervals(
+        intervals,
+        text_fn=lambda i, _d: (
+            "[música dramática\nsube lentamente\ncon intensidad]"
+            if i % 4 == 0
+            else "Diálogo limpio en una línea."
+        ),
+    )
+    q_non_speech = compute_quality_metrics(
+        ref, dlg_plus_non_speech, best_peak_snr=18.0
+    )
+    assert q_non_speech["subtitle"]["metrics"]["line_wrapping"] == 100

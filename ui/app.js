@@ -1302,6 +1302,7 @@ const QUALITY_BADGE_SPECS = [
       "reading_speed",
       "timing_hygiene",
       "text_integrity",
+      "line_wrapping",
     ],
   },
 ];

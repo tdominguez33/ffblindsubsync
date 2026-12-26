@@ -1821,37 +1821,397 @@ class SubtitleSpeechTransformer(TransformerMixin, ComputeSpeechFrameBoundariesMi
         return self.subtitle_speech_results_
 
 
+_MAX_SERIALIZED_WINDOW_SECONDS = 86400.0 * 365
+
+
+def _load_optional_npz_member(loaded: Any, key: str) -> Any:
+    try:
+        return loaded[key]
+    except (TypeError, ValueError, KeyError) as exc:
+        logger.warning(
+            "ignoring unreadable '%s' entry in serialized speech (%s)",
+            key,
+            exc,
+        )
+        return None
+
+
+def _prepare_deserialized_speech(
+    raw: Any,
+    non_speech_label: float,
+    *,
+    allow_empty: bool = True,
+    saved_non_speech_label: Optional[float] = None,
+) -> np.ndarray:
+    arr = np.asarray(raw)
+    if arr.ndim != 1:
+        raise ValueError("expected 1-D speech array, got %d-D" % arr.ndim)
+    if np.issubdtype(arr.dtype, np.complexfloating):
+        raise ValueError("complex speech arrays are not supported")
+    if not (
+        np.issubdtype(arr.dtype, np.floating)
+        or np.issubdtype(arr.dtype, np.integer)
+        or np.issubdtype(arr.dtype, np.bool_)
+    ):
+        raise ValueError("unsupported speech array dtype: %s" % arr.dtype)
+    if not allow_empty and arr.size == 0:
+        raise ValueError("empty optional speech array")
+    is_discrete = np.issubdtype(arr.dtype, np.integer) or np.issubdtype(
+        arr.dtype, np.bool_
+    )
+    if np.issubdtype(arr.dtype, np.floating):
+        speech = np.array(arr, copy=True)
+    else:
+        speech = np.array(arr, dtype=np.float64, copy=True)
+    if not np.all(np.isfinite(speech)):
+        raise ValueError("speech array contains non-finite values")
+
+    below_one_mask = speech < 1.0
+    if not np.any(below_one_mask):
+        return speech
+
+    if is_discrete:
+        speech[below_one_mask] = non_speech_label
+        return speech
+
+    below_one = speech[below_one_mask]
+    uniform_below = bool(
+        np.allclose(below_one, below_one[0], rtol=0.0, atol=1e-6)
+    )
+    if uniform_below and (
+        saved_non_speech_label is None
+        or abs(float(below_one[0]) - saved_non_speech_label) <= 1e-6
+        or abs(float(below_one[0])) <= 1e-6
+    ):
+        speech[below_one_mask] = non_speech_label
+        return speech
+
+    # Continuous speech probabilities (e.g., Silero or fused VAD): preserve values
+    # when non_speech_label matches the saved floor, or linearly rescale via the
+    # inverse of ``1.0 - (1.0 - p) * (1.0 - non_speech_label)``.
+    if saved_non_speech_label is not None and saved_non_speech_label < 1.0:
+        old_nsl = float(saved_non_speech_label)
+    else:
+        min_val = float(np.min(below_one))
+        old_nsl = min_val if min_val < -1e-6 else 0.0
+    if abs(non_speech_label - old_nsl) > 1e-9:
+        scale = (1.0 - non_speech_label) / (1.0 - old_nsl)
+        speech[below_one_mask] = 1.0 - (1.0 - below_one) * scale
+    return speech
+
+
+def _extract_npz_str(raw: Any, key: str) -> Optional[str]:
+    arr = np.asarray(raw)
+    if arr.size != 1:
+        logger.warning(
+            "ignoring malformed '%s' metadata in serialized speech (expected scalar)",
+            key,
+        )
+        return None
+    val = arr.reshape(-1)[0]
+    if isinstance(val, (bytes, np.bytes_)):
+        val = val.decode("utf-8", errors="replace")
+    elif not isinstance(val, (str, np.str_)):
+        logger.warning(
+            "ignoring non-string '%s' metadata in serialized speech", key
+        )
+        return None
+    s = str(val).strip()
+    return s or None
+
+
+def _extract_npz_bool(raw: Any, key: str) -> Optional[bool]:
+    arr = np.asarray(raw)
+    if arr.size != 1:
+        logger.warning(
+            "ignoring malformed '%s' metadata in serialized speech (expected scalar)",
+            key,
+        )
+        return None
+    val = arr.reshape(-1)[0]
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        if int(val) in (0, 1):
+            return bool(val)
+        logger.warning(
+            "ignoring invalid integer '%s' metadata in serialized speech: %r",
+            key,
+            val,
+        )
+        return None
+    if isinstance(val, (bytes, np.bytes_)):
+        val = val.decode("utf-8", errors="replace")
+    if isinstance(val, (str, np.str_)):
+        low = str(val).strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    logger.warning(
+        "ignoring malformed boolean '%s' metadata in serialized speech", key
+    )
+    return None
+
+
+def _extract_npz_float(raw: Any, key: str) -> Optional[float]:
+    arr = np.asarray(raw)
+    if arr.size != 1:
+        logger.warning(
+            "ignoring malformed '%s' metadata in serialized speech (expected scalar)",
+            key,
+        )
+        return None
+    val = arr.reshape(-1)[0]
+    if isinstance(val, (bool, np.bool_)):
+        logger.warning(
+            "ignoring boolean '%s' metadata in serialized speech", key
+        )
+        return None
+    if isinstance(val, (bytes, np.bytes_)):
+        val = val.decode("utf-8", errors="replace")
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        logger.warning(
+            "ignoring non-numeric '%s' metadata in serialized speech", key
+        )
+        return None
+    if not np.isfinite(parsed):
+        logger.warning(
+            "ignoring non-finite '%s' metadata in serialized speech", key
+        )
+        return None
+    return parsed
+
+
 class DeserializeSpeechTransformer(TransformerMixin):
     def __init__(self, non_speech_label: float) -> None:
         super(DeserializeSpeechTransformer, self).__init__()
         self._non_speech_label: float = non_speech_label
         self.deserialized_speech_results_: Optional[np.ndarray] = None
         self.alt_video_speech_results_: List[Tuple[str, np.ndarray]] = []
+        self.reference_source_: Optional[str] = None
+        self.used_embedded_subs_: bool = False
+        self.start_seconds_: Optional[int] = None
+        self.max_duration_seconds_: Optional[float] = None
+        self.partial_reference_: Optional[bool] = None
+        self._audio_fallback_cache_: Optional[
+            Tuple[str, np.ndarray, List[Tuple[str, np.ndarray]]]
+        ] = None
+
+    @property
+    def can_fallback_to_audio(self) -> bool:
+        """Return True when serialized embedded subs also include a cached audio VAD fallback."""
+        return self.used_embedded_subs_ and self._audio_fallback_cache_ is not None
+
+    def fallback_to_audio(
+        self, fname: str
+    ) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]]]:
+        if self._audio_fallback_cache_ is None:
+            raise RuntimeError("no serialized audio VAD fallback available")
+        return self._audio_fallback_cache_[1], list(self._audio_fallback_cache_[2])
 
     def fit(self, fname, *_) -> "DeserializeSpeechTransformer":
-        loaded = np.load(fname)
+        loaded = np.load(fname, allow_pickle=False)
         self.alt_video_speech_results_ = []
+        self.reference_source_ = None
+        self.used_embedded_subs_ = False
+        self.start_seconds_ = None
+        self.max_duration_seconds_ = None
+        self.partial_reference_ = None
+        self._audio_fallback_cache_ = None
         try:
             if hasattr(loaded, "files"):
-                if "speech" in loaded.files:
-                    speech = np.array(loaded["speech"], copy=True)
-                else:
+                if "speech" not in loaded.files:
                     raise ValueError(
                         'could not find "speech" array in '
                         "serialized file; only contains: %s" % loaded.files
                     )
-                if "alt_fc_speech" in loaded.files:
-                    fc_speech = np.array(loaded["alt_fc_speech"], copy=True)
-                    fc_speech[fc_speech < 1.0] = self._non_speech_label
-                    self.alt_video_speech_results_.append(
-                        ("center channel (FC)", fc_speech)
+                saved_nsl: Optional[float] = None
+                if "non_speech_label" in loaded.files:
+                    raw_nsl_arr = _load_optional_npz_member(
+                        loaded, "non_speech_label"
                     )
+                    raw_nsl = (
+                        _extract_npz_float(raw_nsl_arr, "non_speech_label")
+                        if raw_nsl_arr is not None
+                        else None
+                    )
+                    if raw_nsl is not None:
+                        if raw_nsl < 1.0:
+                            saved_nsl = raw_nsl
+                        else:
+                            logger.warning(
+                                "ignoring out-of-range 'non_speech_label' metadata in serialized speech: %s",
+                                raw_nsl,
+                            )
+                speech = _prepare_deserialized_speech(
+                    loaded["speech"],
+                    self._non_speech_label,
+                    saved_non_speech_label=saved_nsl,
+                )
+                if "reference_source" in loaded.files:
+                    raw_ref_src = _load_optional_npz_member(
+                        loaded, "reference_source"
+                    )
+                    if raw_ref_src is not None:
+                        self.reference_source_ = _extract_npz_str(
+                            raw_ref_src, "reference_source"
+                        )
+                used_embedded: Optional[bool] = None
+                if "used_embedded_subs" in loaded.files:
+                    raw_used_emb = _load_optional_npz_member(
+                        loaded, "used_embedded_subs"
+                    )
+                    if raw_used_emb is not None:
+                        used_embedded = _extract_npz_bool(
+                            raw_used_emb, "used_embedded_subs"
+                        )
+                if used_embedded is not None:
+                    self.used_embedded_subs_ = used_embedded
+                elif self.reference_source_ in (
+                    "embedded_text",
+                    "subtitles",
+                    "pgs",
+                    "vobsub",
+                    "dvb",
+                ):
+                    self.used_embedded_subs_ = True
+                if "start_seconds" in loaded.files:
+                    raw_start_arr = _load_optional_npz_member(
+                        loaded, "start_seconds"
+                    )
+                    raw_start = (
+                        _extract_npz_float(raw_start_arr, "start_seconds")
+                        if raw_start_arr is not None
+                        else None
+                    )
+                    if raw_start is not None:
+                        if 0.0 <= raw_start <= _MAX_SERIALIZED_WINDOW_SECONDS:
+                            self.start_seconds_ = int(round(raw_start))
+                        else:
+                            logger.warning(
+                                "ignoring out-of-range 'start_seconds' metadata in serialized speech: %s",
+                                raw_start,
+                            )
+                if "max_duration_seconds" in loaded.files:
+                    raw_max_arr = _load_optional_npz_member(
+                        loaded, "max_duration_seconds"
+                    )
+                    raw_max_dur = (
+                        _extract_npz_float(raw_max_arr, "max_duration_seconds")
+                        if raw_max_arr is not None
+                        else None
+                    )
+                    if raw_max_dur is not None:
+                        if 0.0 < raw_max_dur <= _MAX_SERIALIZED_WINDOW_SECONDS:
+                            self.max_duration_seconds_ = raw_max_dur
+                        else:
+                            logger.warning(
+                                "ignoring out-of-range 'max_duration_seconds' metadata in serialized speech: %s",
+                                raw_max_dur,
+                            )
+                partial_ref: Optional[bool] = None
+                if "partial_reference" in loaded.files:
+                    raw_partial = _load_optional_npz_member(
+                        loaded, "partial_reference"
+                    )
+                    if raw_partial is not None:
+                        partial_ref = _extract_npz_bool(
+                            raw_partial, "partial_reference"
+                        )
+                if partial_ref is not None:
+                    self.partial_reference_ = partial_ref
+                elif self.max_duration_seconds_ is not None:
+                    self.partial_reference_ = True
+
+                if "alt_fc_speech" in loaded.files:
+                    raw_fc = _load_optional_npz_member(loaded, "alt_fc_speech")
+                    if raw_fc is not None:
+                        try:
+                            fc_speech = _prepare_deserialized_speech(
+                                raw_fc,
+                                self._non_speech_label,
+                                allow_empty=False,
+                                saved_non_speech_label=saved_nsl,
+                            )
+                            self.alt_video_speech_results_.append(
+                                ("center channel (FC)", fc_speech)
+                            )
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                "ignoring malformed 'alt_fc_speech' array in serialized speech"
+                            )
+
+                audio_speech: Optional[np.ndarray] = None
+                if "alt_audio_speech" in loaded.files:
+                    raw_audio = _load_optional_npz_member(
+                        loaded, "alt_audio_speech"
+                    )
+                    if raw_audio is not None:
+                        try:
+                            audio_speech = _prepare_deserialized_speech(
+                                raw_audio,
+                                self._non_speech_label,
+                                allow_empty=False,
+                                saved_non_speech_label=saved_nsl,
+                            )
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                "ignoring malformed 'alt_audio_speech' array in serialized speech"
+                            )
+
+                audio_fc: Optional[np.ndarray] = None
+                if "alt_audio_fc_speech" in loaded.files:
+                    raw_audio_fc = _load_optional_npz_member(
+                        loaded, "alt_audio_fc_speech"
+                    )
+                    if raw_audio_fc is not None:
+                        try:
+                            audio_fc = _prepare_deserialized_speech(
+                                raw_audio_fc,
+                                self._non_speech_label,
+                                allow_empty=False,
+                                saved_non_speech_label=saved_nsl,
+                            )
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                "ignoring malformed 'alt_audio_fc_speech' array in serialized speech"
+                            )
+
+                if self.used_embedded_subs_:
+                    if audio_speech is not None:
+                        audio_alts: List[Tuple[str, np.ndarray]] = []
+                        if audio_fc is not None:
+                            audio_alts.append(("center channel (FC)", audio_fc))
+                        self._audio_fallback_cache_ = (
+                            str(fname),
+                            audio_speech,
+                            audio_alts,
+                        )
+                    elif audio_fc is not None:
+                        self._audio_fallback_cache_ = (
+                            str(fname),
+                            audio_fc,
+                            [],
+                        )
+                else:
+                    if audio_speech is not None:
+                        self.alt_video_speech_results_.append(
+                            ("audio VAD fallback", audio_speech)
+                        )
+                    if audio_fc is not None:
+                        self.alt_video_speech_results_.append(
+                            ("audio VAD center channel (FC)", audio_fc)
+                        )
             else:
-                speech = loaded
+                speech = _prepare_deserialized_speech(
+                    loaded, self._non_speech_label
+                )
         finally:
             if hasattr(loaded, "close"):
                 loaded.close()
-        speech[speech < 1.0] = self._non_speech_label
         self.deserialized_speech_results_ = speech
         return self
 

@@ -15,6 +15,8 @@ Produces two independent 0-100 assessments for a sync result:
   - ``timing_hygiene``: healthy durations and absence of internal overlaps.
   - ``text_integrity``: absence of broken encoding / mojibake / missing
     diacritics / empty / duplicate cues.
+  - ``line_wrapping``: compliance with standard 1–2 line subtitle formatting
+    (penalizing 3+ line cues and awkward short-line wraps).
 
 Only final aggregate 0-100 scores are returned (no per-chunk raw series) so the
 payload stays compact across CLI, desktop, and web/Pyodide builds.
@@ -39,9 +41,12 @@ from ffsubsync.split_aligner import (
 
 # Regexes for stripping markup/formatting before CPS & text integrity checks.
 _ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+_HTML_BR_RE = re.compile(r"<\s*br\s*/?\s*>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _ASS_LINEBREAK_RE = re.compile(r"\\[NnHh]")
-_ASS_DRAWING_RE = re.compile(r"\{\\[^}]*\\p[1-9][^}]*\}")
+_ASS_NEWLINE_RE = re.compile(r"\\[Nn]")
+_ASS_NBSP_RE = re.compile(r"\\h")
+_ASS_DRAWING_RE = re.compile(r"\{\\(?:[^}]*\\)?p[1-9](?![a-zA-Z])[^}]*\}")
 _WHITESPACE_RE = re.compile(r"\s+")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 # Common UTF-8 bytes decoded as Windows-1252 / Latin-1 (mojibake).
@@ -89,6 +94,24 @@ def _strip_subtitle_markup(text: str) -> str:
     s = _ASS_TAG_RE.sub("", s)
     s = _HTML_TAG_RE.sub("", s)
     return _WHITESPACE_RE.sub(" ", s).strip()
+
+
+def _extract_visible_lines(text: str) -> List[str]:
+    """Split a subtitle cue into visible non-empty lines after stripping markup."""
+    if not text or _ASS_DRAWING_RE.search(text):
+        return []
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    s = _HTML_BR_RE.sub("\n", s)
+    s = _ASS_NEWLINE_RE.sub("\n", s)
+    s = _ASS_NBSP_RE.sub(" ", s)
+    lines: List[str] = []
+    for raw_line in s.split("\n"):
+        cleaned = _ASS_TAG_RE.sub("", raw_line)
+        cleaned = _HTML_TAG_RE.sub("", cleaned)
+        cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return lines
 
 
 def _effective_char_count(clean_text: str) -> float:
@@ -799,6 +822,74 @@ def _score_text_integrity(cues: List[GenericSubtitle]) -> float:
     )
 
 
+def _is_orphan_line(line: str) -> bool:
+    if _CJK_CHAR_RE.search(line):
+        return _effective_char_count(line) <= 8.0
+    return len(line.split()) == 1 and len(line) <= 12
+
+
+def _score_line_wrapping(
+    cues: List[GenericSubtitle],
+    is_speech: np.ndarray,
+) -> float:
+    """Penalize cues with 3+ lines (standard subtitles use 1-2 lines max)."""
+    if not cues:
+        return 0.0
+
+    speech_lines: List[List[str]] = []
+    all_lines: List[List[str]] = []
+    for i, sub in enumerate(cues):
+        lines = _extract_visible_lines(sub.content or "")
+        if not lines:
+            continue
+        all_lines.append(lines)
+        if i >= len(is_speech) or bool(is_speech[i]):
+            speech_lines.append(lines)
+
+    evaluated = speech_lines if speech_lines else all_lines
+    if not evaluated:
+        return 100.0
+
+    bad_weight = 0.0
+    for lines in evaluated:
+        n_lines = len(lines)
+        if n_lines <= 2:
+            continue
+        if n_lines == 3:
+            joined_len = (
+                sum(
+                    len(line) + 1.2 * len(_CJK_CHAR_RE.findall(line))
+                    for line in lines
+                )
+                + (n_lines - 1)
+            )
+            is_three_speakers = all(
+                line.startswith(("-", "\u2013", "\u2014")) for line in lines
+            )
+            has_orphan = any(_is_orphan_line(line) for line in lines)
+            if not is_three_speakers and (joined_len <= 84.0 or has_orphan):
+                bad_weight += 1.25
+            else:
+                bad_weight += 1.0
+        else:
+            bad_weight += 2.0
+
+    bad_frac = bad_weight / float(len(evaluated))
+    return _piecewise(
+        bad_frac,
+        [
+            (0.00, 100.0),
+            (0.005, 100.0),
+            (0.015, 92.0),
+            (0.03, 76.0),
+            (0.06, 52.0),
+            (0.10, 35.0),
+            (0.20, 15.0),
+            (0.35, 0.0),
+        ],
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public entrypoint
 # ---------------------------------------------------------------------------
@@ -843,6 +934,7 @@ def compute_quality_metrics(
                     "reading_speed": int,
                     "timing_hygiene": int,
                     "text_integrity": int,
+                    "line_wrapping": int,
                 },
             },
         }
@@ -975,6 +1067,7 @@ def compute_quality_metrics(
         cps_score = 0.0
         timing_score = 0.0
         text_score = 0.0
+        line_score = 0.0
         sub_total = 0.0
     else:
         cov_score = _score_timeline_coverage(
@@ -990,14 +1083,18 @@ def compute_quality_metrics(
         cps_score = _score_reading_speed(cues, is_speech)
         timing_score = _score_timing_hygiene(cues, is_speech, sub_format=sub_format)
         text_score = _score_text_integrity(cues)
+        line_score = _score_line_wrapping(cues, is_speech)
 
         sub_total = (
-            0.30 * cov_score
-            + 0.25 * cps_score
-            + 0.25 * timing_score
-            + 0.20 * text_score
+            0.26 * cov_score
+            + 0.22 * cps_score
+            + 0.22 * timing_score
+            + 0.16 * text_score
+            + 0.14 * line_score
         )
-        min_sub_metric = min(cov_score, cps_score, timing_score, text_score)
+        min_sub_metric = min(
+            cov_score, cps_score, timing_score, text_score, line_score
+        )
         if min_sub_metric < 50.0:
             sub_total = min(sub_total, min(69.0, min_sub_metric + 25.0))
         if text_score < 40.0:
@@ -1024,6 +1121,7 @@ def compute_quality_metrics(
                 "reading_speed": _round_score(cps_score),
                 "timing_hygiene": _round_score(timing_score),
                 "text_integrity": _round_score(text_score),
+                "line_wrapping": _round_score(line_score),
             },
         },
     }

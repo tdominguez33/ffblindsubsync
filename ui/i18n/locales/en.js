@@ -157,6 +157,9 @@ export default {
     "quality.metric.text_integrity": "Text integrity",
     "quality.help.text_integrity":
       "Checks for corrupted characters, encoding errors (mojibake), missing diacritics or accented letters, empty lines, and consecutive duplicate cues.",
+    "quality.metric.line_wrapping": "Line formatting",
+    "quality.help.line_wrapping":
+      "Checks that cues follow standard 1–2 line formatting, penalizing 3+ line blocks and awkward short-line breaks.",
 
     "progress.syncing": "Syncing…",
     "progress.preparing": "Preparing…",

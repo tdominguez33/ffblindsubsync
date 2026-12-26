@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import cast, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import ffmpeg
@@ -126,7 +127,10 @@ def make_test_case(
             if args.reference and os.path.exists(args.reference):
                 shutil.copy(args.reference, tar_dir)
         elif os.path.exists(npy_savename):
-            if args.serialize_speech or args.reference == npy_savename:
+            if args.serialize_speech or (
+                args.reference is not None
+                and _paths_refer_to_same_file(args.reference, npy_savename)
+            ):
                 shutil.copy(npy_savename, tar_dir)
             else:
                 shutil.move(npy_savename, tar_dir)
@@ -414,7 +418,10 @@ def _probe_video_fps(
 
 
 def get_srt_pipe_maker(
-    args: argparse.Namespace, srtin: Optional[str]
+    args: argparse.Namespace,
+    srtin: Optional[str],
+    *,
+    start_seconds: Optional[int] = None,
 ) -> Callable[[Optional[float]], Union[Pipeline, Callable[[float], Pipeline]]]:
     if srtin is None:
         srtin_format = "srt"
@@ -432,14 +439,20 @@ def get_srt_pipe_maker(
             ffmpeg_path=getattr(args, "ffmpeg_path", None),
             gui_mode=getattr(args, "gui_mode", False),
         )
+    parser_kwargs = dict(args.__dict__)
+    if start_seconds is not None:
+        parser_kwargs["start_seconds"] = start_seconds
     parser = make_subtitle_parser(
         fmt=srtin_format,
         caching=True,
         fallback_fps=fallback_fps,
-        **args.__dict__,
+        **parser_kwargs,
     )
+    pipe_overrides: Dict[str, Any] = {"parser": parser}
+    if start_seconds is not None:
+        pipe_overrides["start_seconds"] = start_seconds
     return lambda scale_factor: make_subtitle_speech_pipeline(
-        **override(args, scale_factor=scale_factor, parser=parser)
+        **override(args, scale_factor=scale_factor, **pipe_overrides)
     )
 
 
@@ -516,6 +529,108 @@ def _write_candidate_output(
     return None
 
 
+def _paths_refer_to_same_file(path_a: str, path_b: str) -> bool:
+    abs_a = os.path.abspath(path_a)
+    abs_b = os.path.abspath(path_b)
+    if os.path.normcase(abs_a) == os.path.normcase(abs_b):
+        return True
+    try:
+        if os.path.exists(abs_a) and os.path.exists(abs_b):
+            return os.path.samefile(abs_a, abs_b)
+    except OSError:
+        pass
+    return False
+
+
+def _resolve_reference_window(
+    args: argparse.Namespace,
+    reference_pipe: Optional[Pipeline],
+    *,
+    emit_logs: bool = False,
+) -> Tuple[int, Optional[float], bool]:
+    """Return ``(effective_start_seconds, effective_max_duration, is_partial_reference)``."""
+    if reference_pipe is None:
+        return int(args.start_seconds), None, False
+    ref_step = (
+        reference_pipe[-1]
+        if hasattr(reference_pipe, "__getitem__")
+        else reference_pipe
+    )
+    cli_max_dur = getattr(args, "max_duration_seconds", None)
+    if isinstance(ref_step, DeserializeSpeechTransformer):
+        effective_start_seconds = int(args.start_seconds)
+        cached_start = ref_step.start_seconds_
+        if cached_start is not None:
+            if (
+                args.start_seconds == DEFAULT_START_SECONDS
+                and int(cached_start) != DEFAULT_START_SECONDS
+            ):
+                effective_start_seconds = int(cached_start)
+                if emit_logs:
+                    logger.info(
+                        "using start_seconds=%d from serialized speech reference",
+                        effective_start_seconds,
+                    )
+            elif args.start_seconds != int(cached_start):
+                if emit_logs:
+                    logger.warning(
+                        "ignoring --start-seconds=%d for serialized speech reference "
+                        "(recorded with start_seconds=%d)",
+                        args.start_seconds,
+                        int(cached_start),
+                    )
+                effective_start_seconds = int(cached_start)
+        cached_max_dur = ref_step.max_duration_seconds_
+        if ref_step.partial_reference_ is not None:
+            if cli_max_dur is not None and emit_logs:
+                if cached_max_dur is None and not ref_step.partial_reference_:
+                    logger.warning(
+                        "ignoring --max-duration-seconds=%.1f for serialized speech reference "
+                        "(recorded without duration limit)",
+                        float(cli_max_dur),
+                    )
+                elif (
+                    cached_max_dur is not None
+                    and abs(float(cli_max_dur) - float(cached_max_dur)) > 1.0
+                ):
+                    logger.warning(
+                        "ignoring --max-duration-seconds=%.1f for serialized speech reference "
+                        "(recorded with max_duration_seconds=%.1f)",
+                        float(cli_max_dur),
+                        float(cached_max_dur),
+                    )
+            return (
+                effective_start_seconds,
+                cached_max_dur,
+                bool(ref_step.partial_reference_),
+            )
+        return (
+            effective_start_seconds,
+            cli_max_dur,
+            cli_max_dur is not None,
+        )
+
+    if hasattr(ref_step, "start_seconds"):
+        effective_start_seconds = int(getattr(ref_step, "start_seconds"))
+    elif isinstance(ref_step, MultiSegmentVideoSpeechTransformer):
+        effective_start_seconds = 0
+    else:
+        effective_start_seconds = int(args.start_seconds)
+
+    if hasattr(ref_step, "max_duration_seconds"):
+        effective_max_dur = getattr(ref_step, "max_duration_seconds")
+        is_partial = effective_max_dur is not None
+    elif isinstance(
+        ref_step, (SubtitleSpeechTransformer, MultiSegmentVideoSpeechTransformer)
+    ):
+        effective_max_dur = None
+        is_partial = False
+    else:
+        effective_max_dur = cli_max_dur
+        is_partial = cli_max_dur is not None
+    return effective_start_seconds, effective_max_dur, is_partial
+
+
 def _sync_single_subtitle(
     args: argparse.Namespace,
     srtin: Optional[str],
@@ -524,6 +639,7 @@ def _sync_single_subtitle(
     write_output: bool = True,
     srtout: Optional[str] = None,
     keep_in_memory: bool = False,
+    reference_window: Optional[Tuple[int, Optional[float], bool]] = None,
 ) -> Dict[str, Any]:
     archive_meta = (
         (getattr(args, "_archive_context", None) or {})
@@ -566,14 +682,21 @@ def _sync_single_subtitle(
     candidate_reference_source: Optional[str] = candidate["reference_source"]
     sync_was_successful = True
     try:
+        if reference_window is None:
+            reference_window = _resolve_reference_window(
+                args, reference_pipe, emit_logs=True
+            )
+        effective_start_seconds, _, is_partial_reference = reference_window
         skip_sync = args.skip_sync or reference_pipe is None
         skip_infer_framerate_ratio = (
             args.skip_infer_framerate_ratio
             or reference_pipe is None
-            or getattr(args, "max_duration_seconds", None) is not None
+            or is_partial_reference
         )
         resolved_srtout = srtout if srtout is not None else _resolve_srtout(args, srtin)
-        srt_pipe_maker = get_srt_pipe_maker(args, srtin)
+        srt_pipe_maker = get_srt_pipe_maker(
+            args, srtin, start_seconds=effective_start_seconds
+        )
         framerate_ratios = get_framerate_ratios_to_try(args)
         srt_pipes = [srt_pipe_maker(1.0)] + [
             srt_pipe_maker(rat) for rat in framerate_ratios
@@ -834,7 +957,7 @@ def _sync_single_subtitle(
                         reference_speech,
                         list(cand_pipe.named_steps["scale"].subs_),
                         sample_rate=SAMPLE_RATE,
-                        start_seconds=args.start_seconds,
+                        start_seconds=effective_start_seconds,
                         split_penalty=split_penalty * SAMPLE_RATE,
                         length_penalty=length_penalty,
                         offset_step_samples=1.0 / subsample,
@@ -878,7 +1001,7 @@ def _sync_single_subtitle(
                         list(cand_pipe.named_steps["scale"].subs_),
                         global_offset_samples=cand_global,
                         sample_rate=SAMPLE_RATE,
-                        start_seconds=args.start_seconds,
+                        start_seconds=effective_start_seconds,
                         split_penalty=DEFAULT_AUTO_SPLIT_PENALTY * SAMPLE_RATE,
                         length_penalty=length_penalty,
                         offset_step_samples=1.0 / subsample,
@@ -932,7 +1055,7 @@ def _sync_single_subtitle(
                 list(scale_step.subs_),
                 offsets_samples,
                 sample_rate=SAMPLE_RATE,
-                start_seconds=args.start_seconds,
+                start_seconds=effective_start_seconds,
                 length_penalty=length_penalty,
             ):
                 sync_was_successful = True
@@ -943,7 +1066,7 @@ def _sync_single_subtitle(
                     offsets_samples,
                     profile=alignment_profile,
                     sample_rate=SAMPLE_RATE,
-                    start_seconds=args.start_seconds,
+                    start_seconds=effective_start_seconds,
                 )
                 profile_offset_seconds = profile_delta_samples / float(SAMPLE_RATE)
                 if abs(profile_delta_samples) > 1e-6:
@@ -991,7 +1114,7 @@ def _sync_single_subtitle(
                     float(offset_samples),
                     profile=alignment_profile,
                     sample_rate=SAMPLE_RATE,
-                    start_seconds=args.start_seconds,
+                    start_seconds=effective_start_seconds,
                 )
                 profile_offset_seconds = profile_delta_samples / float(SAMPLE_RATE)
                 if abs(profile_delta_samples) > 1e-6:
@@ -1024,7 +1147,7 @@ def _sync_single_subtitle(
                     reference_speech,
                     list(out_subs),
                     sample_rate=SAMPLE_RATE,
-                    start_seconds=args.start_seconds,
+                    start_seconds=effective_start_seconds,
                     best_peak_snr=best_peak_snr,
                     best_peak_margin=best_peak_margin,
                     sync_was_successful=sync_was_successful,
@@ -1035,9 +1158,7 @@ def _sync_single_subtitle(
                     sub_format=getattr(out_subs, "_sub_format", "srt"),
                     reference_kind=reference_kind,
                     profile_offset_seconds=profile_offset_seconds,
-                    partial_reference=(
-                        getattr(args, "max_duration_seconds", None) is not None
-                    ),
+                    partial_reference=is_partial_reference,
                 )
                 s_q = quality["sync"]
                 sub_q = quality["subtitle"]
@@ -1050,12 +1171,13 @@ def _sync_single_subtitle(
                     s_q["metrics"]["sync_integrity"],
                 )
                 logger.info(
-                    "subtitle quality: %d/100 (coverage=%d, speed=%d, timing=%d, text=%d)",
+                    "subtitle quality: %d/100 (coverage=%d, speed=%d, timing=%d, text=%d, lines=%d)",
                     sub_q["score"],
                     sub_q["metrics"]["timeline_coverage"],
                     sub_q["metrics"]["reading_speed"],
                     sub_q["metrics"]["timing_hygiene"],
                     sub_q["metrics"]["text_integrity"],
+                    sub_q["metrics"]["line_wrapping"],
                 )
             except Exception:
                 logger.debug("failed to compute quality metrics", exc_info=True)
@@ -1138,6 +1260,8 @@ def try_sync(
     )
     multi_mode = len(args.srtin) > 1 or expanded_from_dir or rank_only or in_memory_only
 
+    ref_window = _resolve_reference_window(args, reference_pipe, emit_logs=True)
+
     if not multi_mode:
         srtin = args.srtin[0]
         if candidate_progress_cb is not None:
@@ -1151,6 +1275,7 @@ def try_sync(
             reference_pipe,
             write_output=True,
             keep_in_memory=False,
+            reference_window=ref_window,
         )
         sync_was_successful = bool(cand["sync_was_successful"]) and not cand.get("error")
         if cand.get("reference_source") is not None:
@@ -1190,6 +1315,7 @@ def try_sync(
             reference_pipe,
             write_output=False,
             keep_in_memory=True,
+            reference_window=ref_window,
         )
         raw_candidates.append(cand)
 
@@ -1572,7 +1698,7 @@ def validate_args(args: argparse.Namespace) -> None:
         and not is_remote_url(args.reference)  # can't list a remote dir for sibling srts
         and args.extract_subs_from_stream is None
         and not args.gui_mode
-        and not args.make_test_case
+        and not _should_serialize_speech(args)
         and sys.stdin.isatty()  # don't hijack subtitles piped in on stdin
     ):
         # No input subtitles were given (and nothing is piped in), so look for
@@ -1604,6 +1730,43 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError(
                 "need to specify input and output srt files for test cases"
             )
+    speech_output = getattr(args, "speech_output", None)
+    if speech_output is not None and not str(speech_output).strip():
+        raise ValueError("--speech-output must be a non-empty file path")
+    if _should_serialize_speech(args) and not args.reference:
+        raise ValueError("need a reference video or subtitle to serialize speech")
+    if (
+        _should_serialize_speech(args)
+        and args.srtin
+        and len(args.srtin) == 1
+        and args.reference
+        and args.srtin[0] is not None
+        and (
+            args.srtin[0] == args.reference
+            or (
+                not is_remote_url(args.reference)
+                and _paths_refer_to_same_file(args.srtin[0], args.reference)
+            )
+        )
+    ):
+        raise ValueError(
+            "cannot serialize speech when input subtitle is the same as reference "
+            "(or in offset-only mode without a separate reference)"
+        )
+    if args.make_test_case and speech_output is not None:
+        raise ValueError("cannot combine --make-test-case with --speech-output")
+    if args.make_test_case and args.reference and is_remote_url(args.reference):
+        raise ValueError("cannot use --make-test-case with a remote URL reference")
+    if (
+        args.serialize_speech
+        and speech_output is None
+        and args.reference
+        and is_remote_url(args.reference)
+    ):
+        raise ValueError(
+            "cannot infer serialized speech path from a remote URL reference; "
+            "specify --speech-output <path>"
+        )
     rank_only = bool(getattr(args, "rank_only", False))
     save_all = bool(getattr(args, "save_all", False))
     if rank_only and args.overwrite_input:
@@ -1626,8 +1789,10 @@ def validate_args(args: argparse.Namespace) -> None:
             or bool(getattr(args, "_expanded_from_dir", False))
             or rank_only
         )
+        is_extract_only = _should_serialize_speech(args) and not args.srtin
         writes_sub_to_stdout = (
             not is_multi
+            and not is_extract_only
             and args.srtout is None
             and not args.overwrite_input
             and not bool(getattr(args, "auto_srtout", False))
@@ -1655,6 +1820,10 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.extract_subs_from_stream is not None:
         if args.make_test_case:
             raise ValueError("test case is for sync and not subtitle extraction")
+        if _should_serialize_speech(args):
+            raise ValueError(
+                "cannot combine speech serialization with --extract-subs-from-stream"
+            )
         if args.srtin:
             raise ValueError(
                 "stream specified for reference subtitle extraction; "
@@ -1736,12 +1905,33 @@ def validate_file_permissions(args: argparse.Namespace) -> None:
                 action="write output subtitles", file=args.srtout
             )
         )
-    if args.make_test_case or args.serialize_speech:
-        npy_savename = os.path.splitext(args.reference)[0] + ".npz"
-        if os.path.exists(npy_savename) and not os.access(npy_savename, os.W_OK):
+    if _should_serialize_speech(args):
+        npy_savename = _npy_savename(args)
+        sep_suffixes = tuple(sep for sep in (os.sep, os.altsep) if sep)
+        if os.path.isdir(npy_savename) or (
+            sep_suffixes and npy_savename.endswith(sep_suffixes)
+        ):
             raise ValueError(
-                "unable to write test case file archive %s (try checking permissions)"
-                % npy_savename
+                "unable to write serialized speech to directory: %s" % npy_savename
+            )
+        skips_self_overwrite = (
+            args.reference is not None
+            and not is_remote_url(args.reference)
+            and _paths_refer_to_same_file(args.reference, npy_savename)
+        )
+        if (
+            not skips_self_overwrite
+            and os.path.exists(npy_savename)
+            and not os.access(npy_savename, os.W_OK)
+        ):
+            target_label = (
+                "test case file archive"
+                if args.make_test_case
+                else "serialized speech file"
+            )
+            raise ValueError(
+                "unable to write %s %s (try checking permissions)"
+                % (target_label, npy_savename)
             )
     json_output = getattr(args, "json_output", None)
     if json_output:
@@ -1772,8 +1962,115 @@ def _setup_logging(
     return log_path, log_handler
 
 
+def _should_serialize_speech(args: argparse.Namespace) -> bool:
+    return bool(
+        args.make_test_case
+        or args.serialize_speech
+        or getattr(args, "speech_output", None)
+    )
+
+
 def _npy_savename(args: argparse.Namespace) -> str:
+    speech_output = getattr(args, "speech_output", None)
+    if speech_output:
+        return str(speech_output)
     return os.path.splitext(args.reference)[0] + ".npz"
+
+
+def _serialize_reference_speech(
+    args: argparse.Namespace, reference_pipe: Pipeline
+) -> None:
+    target = _npy_savename(args)
+    if (
+        args.reference
+        and not is_remote_url(args.reference)
+        and _paths_refer_to_same_file(args.reference, target)
+    ):
+        logger.info(
+            "skipping speech serialization because target matches reference: %s",
+            target,
+        )
+        return
+
+    ref_step = (
+        reference_pipe[-1]
+        if hasattr(reference_pipe, "__getitem__")
+        else reference_pipe
+    )
+    payload: Dict[str, Any] = {
+        "speech": reference_pipe.transform(args.reference),
+    }
+
+    ref_source = _resolve_reference_source(reference_pipe)
+    if ref_source:
+        payload["reference_source"] = np.array(ref_source)
+
+    used_embedded = isinstance(
+        ref_step, (SubtitleSpeechTransformer, PGSSpeechTransformer)
+    ) or bool(getattr(ref_step, "used_embedded_subs_", False))
+    payload["used_embedded_subs"] = np.array(used_embedded, dtype=bool)
+
+    effective_start, max_dur, is_partial = _resolve_reference_window(
+        args, reference_pipe, emit_logs=False
+    )
+    payload["start_seconds"] = np.array(effective_start, dtype=np.int64)
+    payload["partial_reference"] = np.array(is_partial, dtype=bool)
+    if max_dur is not None:
+        payload["max_duration_seconds"] = np.array(float(max_dur), dtype=np.float64)
+    saved_nsl = float(
+        getattr(ref_step, "_non_speech_label", getattr(args, "non_speech_label", 0.0))
+    )
+    payload["non_speech_label"] = np.array(saved_nsl, dtype=np.float64)
+
+    for cand_label, cand_speech in list(
+        getattr(ref_step, "alt_video_speech_results_", None) or []
+    ):
+        low_label = str(cand_label).lower()
+        if (
+            "audio" in low_label
+            and "center channel" in low_label
+            and "alt_audio_fc_speech" not in payload
+        ):
+            payload["alt_audio_fc_speech"] = cand_speech
+        elif "center channel" in low_label and "alt_fc_speech" not in payload:
+            payload["alt_fc_speech"] = cand_speech
+        elif "audio" in low_label and "alt_audio_speech" not in payload:
+            payload["alt_audio_speech"] = cand_speech
+
+    audio_fb_cache = getattr(ref_step, "_audio_fallback_cache_", None)
+    if (
+        isinstance(audio_fb_cache, tuple)
+        and len(audio_fb_cache) == 3
+        and audio_fb_cache[1] is not None
+    ):
+        payload["alt_audio_speech"] = audio_fb_cache[1]
+        for fb_label, fb_speech in list(audio_fb_cache[2] or []):
+            if "center channel" in str(fb_label).lower():
+                payload["alt_audio_fc_speech"] = fb_speech
+                break
+
+    abs_target = os.path.abspath(target)
+    parent = os.path.dirname(abs_target) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent,
+            prefix=".ffsubsync_speech_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            np.savez_compressed(tmp_file, **payload)
+        os.replace(tmp_path, abs_target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _resolve_reference_source(reference_pipe: Optional[Pipeline]) -> Optional[str]:
@@ -1878,24 +2175,38 @@ def _run_impl(
     result["reference_source"] = _resolve_reference_source(reference_pipe)
     if return_reference_pipe:
         result["reference_pipe"] = reference_pipe
-    if args.make_test_case or args.serialize_speech:
+    should_serialize = _should_serialize_speech(args)
+    if should_serialize and not args.srtin:
         logger.info("serializing speech...")
-        np.savez_compressed(
-            _npy_savename(args), speech=reference_pipe.transform(args.reference)
-        )
+        _serialize_reference_speech(args, reference_pipe)
         logger.info("...done")
-        if not args.srtin:
-            logger.info(
-                "unsynchronized subtitle file not specified; skipping synchronization"
-            )
-            return False
-    return try_sync(
+        logger.info(
+            "unsynchronized subtitle file not specified; skipping synchronization"
+        )
+        return False
+    sync_ok = try_sync(
         args,
         reference_pipe,
         result,
         candidate_progress_cb=candidate_progress_cb,
         in_memory_only=in_memory_only,
     )
+    if should_serialize:
+        logger.info("serializing speech...")
+        if args.make_test_case:
+            _serialize_reference_speech(args, reference_pipe)
+            logger.info("...done")
+        else:
+            try:
+                _serialize_reference_speech(args, reference_pipe)
+                logger.info("...done")
+            except Exception as e:
+                logger.warning(
+                    "failed to serialize speech to %s (%s); continuing with sync results",
+                    _npy_savename(args),
+                    e,
+                )
+    return sync_ok
 
 
 def validate_and_transform_args(
@@ -2411,6 +2722,13 @@ def add_cli_only_args(parser: argparse.ArgumentParser) -> None:
         "--serialize-speech",
         action="store_true",
         help="If specified, serialize reference speech to a numpy array.",
+    )
+    parser.add_argument(
+        "--speech-output",
+        default=None,
+        help="Write serialized reference speech (.npz) to this file path "
+        "(implies --serialize-speech). Useful when the reference is a remote "
+        "URL or resides in a read-only directory.",
     )
     parser.add_argument(
         "--extract-subs-from-stream",
